@@ -1,0 +1,16 @@
+{
+  "name": "school-sync",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Portable Classi & LoiLoNote -> Google Calendar sync for Muse VM and macOS",
+  "scripts": {
+    "fetch": "node fetch_school.js",
+    "login:loilo": "HEADLESS=false node fetch_school.js --login-loilo",
+    "smoke": "node fetch_school.js --smoke",
+    "test": "node --test tests/test_fetch_school.mjs && python3 -m unittest discover -s tests -v"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "playwright": "^1.50.0"
+  }
+}

@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+data/
+logs/
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+chrome-profile/

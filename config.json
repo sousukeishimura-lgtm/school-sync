@@ -1,0 +1,22 @@
+{
+  "calendar_id": "primary",
+  "timezone": "Asia/Tokyo",
+  "sync_window_past_days": 14,
+  "sync_window_future_days": 90,
+  "require_stable_id_for_standalone_events": false,
+  "fuzzy_dedup_threshold": 0.78,
+  "morning_summary": {
+    "enabled": true,
+    "title_prefix": "【朝の学校まとめ】",
+    "start_time": "06:00",
+    "end_time": "06:30",
+    "evening_rollover_hour": 18
+  },
+  "colors": {
+    "classi_assignment": "11",
+    "loilo_assignment": "6",
+    "school_event": "2",
+    "morning_summary": "9",
+    "auth_alert": "11"
+  }
+}

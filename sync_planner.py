@@ -1,0 +1,1054 @@
+#!/usr/bin/env python3
+"""Deterministic Google Calendar sync planner for Classi & LoiLoNote data.
+
+Features:
+  - Single-source-of-truth sync window (--print-window + strict window clamping)
+  - Evening rollover (runs at/after evening_rollover_hour target next morning's summary)
+  - Stable ID hierarchy: external_id -> canonical URL ID -> NFKC-normalized hash
+  - Same-day fuzzy title deduplication guard for ID-less items
+  - Safe all-day rescheduling (create + delete) respecting gcalendar update constraints
+  - Partial-failure protection (never deletes unrelated/failed-source events)
+  - Run summary generator detecting Classi, LoiLoNote, and gcalendar auth errors
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import hashlib
+import json
+import os
+import re
+import shlex
+import unicodedata
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+SYNC_ID_RE = re.compile(r"^\[school-sync-id:\s*([^\]]+)\]\s*$", re.MULTILINE)
+SYNC_HASH_RE = re.compile(r"^\[school-sync-hash:\s*([^\]]+)\]\s*$", re.MULTILINE)
+TIME_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+DATE_YYYYMMDD_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+TITLE_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
+FUZZY_NOISE_RE = re.compile(r"[\s\-_/・、。,.!！?？:：;；()（）「」『』【】\[\]の]+")
+
+VOLATILE_QUERY_KEYS = {
+    "token",
+    "auth",
+    "session",
+    "sid",
+    "ts",
+    "timestamp",
+    "t",
+    "_",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "backto",
+    "redirect",
+    "state",
+    "nonce",
+}
+
+JST = dt.timezone(dt.timedelta(hours=9))
+
+
+def _resolve_calendar_id(config: Dict[str, Any]) -> str:
+    env_cal = os.environ.get("CALENDAR_ID", "").strip()
+    if env_cal:
+        return env_cal
+    cfg_cal = str(config.get("calendar_id") or "").strip()
+    return cfg_cal or "primary"
+
+
+def _norm_text(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    nfkc = unicodedata.normalize("NFKC", str(value))
+    return re.sub(r"\s+", " ", nfkc.strip())
+
+
+def _normalize_for_fuzzy(title: Optional[str]) -> str:
+    text = _norm_text(title).lower()
+    while True:
+        stripped = TITLE_PREFIX_RE.sub("", text, count=1)
+        if stripped == text:
+            break
+        text = stripped.strip()
+    return FUZZY_NOISE_RE.sub("", text)
+
+
+def _slug_id(value: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._:-]+", "-", _norm_text(value))
+    return cleaned.strip("-")[:80] or "item"
+
+
+def _stable_hash(*parts: str, length: int = 12) -> str:
+    joined = "|".join(_norm_text(p).lower() for p in parts)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:length]
+
+
+def _parse_date(date_str: Optional[str]) -> Optional[dt.date]:
+    if not date_str:
+        return None
+    m = DATE_YYYYMMDD_RE.match(str(date_str).strip())
+    if not m:
+        return None
+    try:
+        return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _parse_datetime_jst(iso_str: Optional[str]) -> Optional[dt.datetime]:
+    if not iso_str:
+        return None
+    raw = str(iso_str).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=JST)
+    return parsed.astimezone(JST)
+
+
+def _parse_hhmm(time_str: Optional[str]) -> Optional[Tuple[int, int]]:
+    if not time_str:
+        return None
+    m = TIME_HHMM_RE.match(str(time_str).strip())
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour, minute
+    return None
+
+
+def _fmt_rfc3339(date_val: dt.date, hour: int, minute: int, tz: dt.timezone = JST) -> str:
+    return dt.datetime(date_val.year, date_val.month, date_val.day, hour, minute, 0, tzinfo=tz).isoformat()
+
+
+def compute_sync_window(config: Dict[str, Any], now_jst: Optional[dt.datetime] = None) -> Dict[str, Any]:
+    now = (
+        now_jst.astimezone(JST)
+        if now_jst and now_jst.tzinfo
+        else (now_jst.replace(tzinfo=JST) if now_jst else dt.datetime.now(JST))
+    )
+    today = now.date()
+    past_days = int(config.get("sync_window_past_days", 14))
+    future_days = int(config.get("sync_window_future_days", 90))
+
+    start_date = today - dt.timedelta(days=max(0, past_days))
+    end_date = today + dt.timedelta(days=max(1, future_days))
+
+    ms_cfg = config.get("morning_summary") or {}
+    rollover_hour = int(ms_cfg.get("evening_rollover_hour", 18))
+    summary_date = today + dt.timedelta(days=1) if now.hour >= rollover_hour else today
+
+    return {
+        "calendar_id": _resolve_calendar_id(config),
+        "now_jst": now.isoformat(),
+        "run_date": today.isoformat(),
+        "summary_date": summary_date.isoformat(),
+        "window_start_date": start_date.isoformat(),
+        "window_end_date": end_date.isoformat(),
+        "time_min": f"{start_date.isoformat()}T00:00:00+09:00",
+        "time_max": f"{(end_date + dt.timedelta(days=1)).isoformat()}T23:59:59+09:00",
+    }
+
+
+def extract_url_stable_id(url: Optional[str]) -> Optional[str]:
+    """Derive a stable identifier from a Classi / LoiLoNote URL, ignoring volatile query params."""
+    if not url:
+        return None
+    raw = _norm_text(url)
+    if not raw.startswith(("http://", "https://")):
+        return None
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.rstrip("/")
+    if not host or not path or path in ("/", "/login", "/home", "/top"):
+        return None
+    stable_params: List[Tuple[str, str]] = []
+    for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+        if k.lower() in VOLATILE_QUERY_KEYS:
+            continue
+        stable_params.append((k, v))
+    stable_params.sort()
+    canonical = f"{host}{path}"
+    if stable_params:
+        canonical += "?" + urllib.parse.urlencode(stable_params)
+    if len(path.strip("/").split("/")) < 2 and not stable_params and not re.search(r"\d", path):
+        return None
+    return "url-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def extract_sync_meta(description: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    if not description:
+        return None, None
+    id_match = SYNC_ID_RE.search(description)
+    hash_match = SYNC_HASH_RE.search(description)
+    sync_id = id_match.group(1).strip() if id_match else None
+    sync_hash = hash_match.group(1).strip() if hash_match else None
+    return sync_id, sync_hash
+
+
+def _compute_payload_hash(
+    summary: str,
+    body_without_hash: str,
+    all_day: bool,
+    start: str,
+    end: str,
+    color_id: Optional[str],
+) -> str:
+    canonical = json.dumps(
+        {
+            "summary": summary,
+            "body": body_without_hash,
+            "all_day": all_day,
+            "start": start,
+            "end": end,
+            "color_id": color_id or "",
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def _make_desired_event(
+    *,
+    sync_id: str,
+    summary: str,
+    body_lines: List[str],
+    all_day: bool,
+    start: str,
+    end: str,
+    color_id: Optional[str],
+    has_stable_id: bool = True,
+    source: str = "school",
+    kind: str = "event",
+    target_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    clean_lines = [line.rstrip() for line in body_lines if line is not None]
+    base_body = "\n".join(clean_lines).strip()
+    footer_id = f"[school-sync-id: {sync_id}]"
+    body_for_hash = f"{base_body}\n\n{footer_id}" if base_body else footer_id
+    sync_hash = _compute_payload_hash(summary, body_for_hash, all_day, start, end, color_id)
+    description = f"{body_for_hash}\n[school-sync-hash: {sync_hash}]"
+    return {
+        "sync_id": sync_id,
+        "sync_hash": sync_hash,
+        "summary": summary,
+        "description": description,
+        "all_day": all_day,
+        "start": start,
+        "end": end,
+        "color_id": color_id,
+        "has_stable_id": has_stable_id,
+        "source": source,
+        "kind": kind,
+        "target_date": target_date,
+        "_body_lines": clean_lines,
+    }
+
+
+def _rebind_sync_id(ev: Dict[str, Any], new_sync_id: str) -> Dict[str, Any]:
+    return _make_desired_event(
+        sync_id=new_sync_id,
+        summary=ev["summary"],
+        body_lines=ev["_body_lines"],
+        all_day=ev["all_day"],
+        start=ev["start"],
+        end=ev["end"],
+        color_id=ev["color_id"],
+        has_stable_id=True,
+        source=ev["source"],
+        kind=ev["kind"],
+        target_date=ev["target_date"],
+    )
+
+
+def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    indexed: Dict[str, Dict[str, Any]] = {}
+    for ev in existing_events:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("eventType") == "birthday":
+            continue
+        sync_id, sync_hash = extract_sync_meta(ev.get("description"))
+        if not sync_id:
+            continue
+        start_obj = ev.get("start") or {}
+        end_obj = ev.get("end") or {}
+        is_all_day = "date" in start_obj and "dateTime" not in start_obj
+        start_val = start_obj.get("date") if is_all_day else start_obj.get("dateTime")
+        end_val = end_obj.get("date") if is_all_day else end_obj.get("dateTime")
+        event_date = start_val[:10] if isinstance(start_val, str) and len(start_val) >= 10 else None
+        parts = sync_id.split(":", 2)
+        indexed[sync_id] = {
+            "event_id": ev.get("id"),
+            "sync_id": sync_id,
+            "sync_hash": sync_hash,
+            "source": parts[0] if len(parts) >= 2 else "",
+            "kind": parts[1] if len(parts) >= 2 else "",
+            "all_day": is_all_day,
+            "start": start_val,
+            "end": end_val,
+            "date": event_date,
+            "summary": ev.get("summary") or "",
+            "fuzzy_title": _normalize_for_fuzzy(ev.get("summary")),
+        }
+    return indexed
+
+
+def _find_fuzzy_existing_match(
+    desired_ev: Dict[str, Any],
+    existing_map: Dict[str, Dict[str, Any]],
+    claimed_sync_ids: set[str],
+    threshold: float,
+) -> Optional[str]:
+    """Match an ID-less desired item against existing managed events on the same date (+/-1d for assignments)."""
+    cand_norm = _normalize_for_fuzzy(desired_ev.get("summary"))
+    cand_date = _parse_date(desired_ev.get("target_date"))
+    if not cand_norm or not cand_date:
+        return None
+
+    max_day_delta = 1 if desired_ev.get("kind") == "assignment" else 0
+    best_sid: Optional[str] = None
+    best_score = 0.0
+
+    for sid, ex in existing_map.items():
+        if sid in claimed_sync_ids:
+            continue
+        if ex.get("source") != desired_ev.get("source") or ex.get("kind") != desired_ev.get("kind"):
+            continue
+        ex_date = _parse_date(ex.get("date"))
+        if not ex_date or abs((ex_date - cand_date).days) > max_day_delta:
+            continue
+        ex_norm = ex.get("fuzzy_title") or ""
+        if not ex_norm:
+            continue
+
+        if cand_norm == ex_norm:
+            score = 1.0
+        elif min(len(cand_norm), len(ex_norm)) >= 4 and (cand_norm in ex_norm or ex_norm in cand_norm):
+            score = 0.92
+        else:
+            score = difflib.SequenceMatcher(None, cand_norm, ex_norm).ratio()
+
+        if score >= threshold and score > best_score:
+            best_score = score
+            best_sid = sid
+
+    return best_sid
+
+
+def build_desired_events(
+    collected: Dict[str, Any],
+    config: Dict[str, Any],
+    existing_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    colors = config.get("colors", {})
+    collected_dt = _parse_datetime_jst(collected.get("collected_at"))
+    if collected_dt is None:
+        rd = _parse_date(collected.get("run_date"))
+        if rd:
+            collected_dt = dt.datetime(rd.year, rd.month, rd.day, 6, 0, tzinfo=JST)
+        else:
+            collected_dt = dt.datetime.now(JST)
+
+    window = compute_sync_window(config, now_jst=collected_dt)
+    window_start = _parse_date(window["window_start_date"])
+    window_end = _parse_date(window["window_end_date"])
+    summary_date_obj = _parse_date(window["summary_date"]) or collected_dt.date()
+    summary_date = summary_date_obj.isoformat()
+
+    require_stable_id = bool(config.get("require_stable_id_for_standalone_events", False))
+    fuzzy_threshold = float(config.get("fuzzy_dedup_threshold", 0.78))
+    existing_index = existing_map or {}
+
+    desired: List[Dict[str, Any]] = []
+    claimed_sync_ids: set[str] = set()
+    deferred_future_notes: List[str] = []
+    demoted_event_notices: List[Dict[str, Any]] = []
+
+    assignments = collected.get("assignments") or []
+    valid_assignments_for_digest: List[Dict[str, Any]] = []
+    for item in assignments:
+        if not isinstance(item, dict):
+            continue
+        source = _norm_text(item.get("source")).lower()
+        if source not in ("classi", "loilo"):
+            source = "classi" if "classi" in source else "loilo" if "loilo" in source or "ロイロ" in source else "school"
+        title = _norm_text(item.get("title"))
+        due_date_obj = _parse_date(item.get("due_date"))
+        if not title:
+            continue
+        subject = _norm_text(item.get("subject"))
+        submitted = bool(item.get("submitted", False))
+        due_time = _parse_hhmm(item.get("due_time"))
+        url = _norm_text(item.get("url"))
+        details = _norm_text(item.get("details"))
+
+        valid_assignments_for_digest.append(
+            {
+                "source": source,
+                "subject": subject,
+                "title": title,
+                "due_date": due_date_obj.isoformat() if due_date_obj else "期限未定",
+                "due_time": item.get("due_time") or "",
+                "submitted": submitted,
+            }
+        )
+
+        if not due_date_obj:
+            continue
+
+        if window_start and due_date_obj < window_start:
+            continue
+        if window_end and due_date_obj > window_end:
+            deferred_future_notes.append(f"[課題/{due_date_obj.isoformat()}] {subject + ' ' if subject else ''}{title}")
+            continue
+
+        ext_id = _norm_text(item.get("external_id"))
+        url_id = extract_url_stable_id(url)
+        if ext_id:
+            sync_id = f"{source}:assignment:{_slug_id(ext_id)}"
+            has_stable = True
+        elif url_id:
+            sync_id = f"{source}:assignment:{url_id}"
+            has_stable = True
+        else:
+            sync_id = f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(title))}"
+            has_stable = False
+
+        tag = "[Classi課題]" if source == "classi" else "[ロイロ課題]" if source == "loilo" else "[学校課題]"
+        status_prefix = "[提出済]" if submitted else ""
+        subj_part = f"{subject}: " if subject else ""
+        summary = f"{status_prefix}{tag} {subj_part}{title}"
+
+        if due_time and not (due_time == (0, 0)):
+            end_dt = dt.datetime(due_date_obj.year, due_date_obj.month, due_date_obj.day, due_time[0], due_time[1], tzinfo=JST)
+            start_dt = end_dt - dt.timedelta(minutes=30)
+            day_floor = dt.datetime(due_date_obj.year, due_date_obj.month, due_date_obj.day, 0, 0, tzinfo=JST)
+            if start_dt < day_floor:
+                start_dt = day_floor
+            all_day = False
+            start_str = start_dt.isoformat()
+            end_str = end_dt.isoformat()
+        else:
+            all_day = True
+            start_str = due_date_obj.isoformat()
+            end_str = (due_date_obj + dt.timedelta(days=1)).isoformat()
+
+        body_lines = [
+            f"取得元: {'Classi' if source == 'classi' else 'ロイロノート' if source == 'loilo' else source}",
+            f"教科: {subject or '未指定'}",
+            f"提出状況: {'提出済' if submitted else '未提出'}",
+            f"提出期限: {due_date_obj.isoformat()}" + (f" {due_time[0]:02d}:{due_time[1]:02d}" if due_time else "（終日）"),
+        ]
+        if details:
+            body_lines.append(f"内容: {details}")
+        if url:
+            body_lines.append(f"URL: {url}")
+
+        color_id = colors.get("classi_assignment") if source == "classi" else colors.get("loilo_assignment")
+        ev_obj = _make_desired_event(
+            sync_id=sync_id,
+            summary=summary,
+            body_lines=body_lines,
+            all_day=all_day,
+            start=start_str,
+            end=end_str,
+            color_id=color_id,
+            has_stable_id=has_stable,
+            source=source,
+            kind="assignment",
+            target_date=due_date_obj.isoformat(),
+        )
+
+        if sync_id not in existing_index:
+            matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
+            if matched_sid:
+                ev_obj = _rebind_sync_id(ev_obj, matched_sid)
+
+        if ev_obj["sync_id"] in claimed_sync_ids:
+            continue
+        claimed_sync_ids.add(ev_obj["sync_id"])
+        desired.append(ev_obj)
+
+    events = collected.get("events") or []
+    for item in events:
+        if not isinstance(item, dict):
+            continue
+        source = _norm_text(item.get("source")).lower() or "school"
+        title = _norm_text(item.get("title"))
+        date_obj = _parse_date(item.get("date"))
+        if not title or not date_obj:
+            continue
+        end_date_obj = _parse_date(item.get("end_date")) or date_obj
+        if end_date_obj < date_obj:
+            end_date_obj = date_obj
+
+        if window_start and end_date_obj < window_start:
+            continue
+        if window_end and date_obj > window_end:
+            deferred_future_notes.append(f"[予定/{date_obj.isoformat()}] {title}")
+            continue
+
+        category = _norm_text(item.get("category")) or "学校情報"
+        ext_id = _norm_text(item.get("external_id"))
+        url = _norm_text(item.get("url"))
+        url_id = extract_url_stable_id(url)
+        details = _norm_text(item.get("details"))
+
+        if ext_id:
+            sync_id = f"{source}:event:{_slug_id(ext_id)}:{date_obj.isoformat()}"
+            has_stable = True
+        elif url_id:
+            sync_id = f"{source}:event:{url_id}:{date_obj.isoformat()}"
+            has_stable = True
+        else:
+            if require_stable_id:
+                demoted_event_notices.append(
+                    {
+                        "source": source,
+                        "title": f"[{category}] {title} ({date_obj.isoformat()})",
+                        "posted_date": date_obj.isoformat(),
+                        "summary": details,
+                        "url": url,
+                    }
+                )
+                continue
+            sync_id = f"{source}:event:{_stable_hash(source, _normalize_for_fuzzy(title), date_obj.isoformat())}"
+            has_stable = False
+
+        start_hm = _parse_hhmm(item.get("start_time"))
+        end_hm = _parse_hhmm(item.get("end_time"))
+        if start_hm:
+            all_day = False
+            start_dt = dt.datetime(date_obj.year, date_obj.month, date_obj.day, start_hm[0], start_hm[1], tzinfo=JST)
+            if end_hm:
+                end_dt = dt.datetime(end_date_obj.year, end_date_obj.month, end_date_obj.day, end_hm[0], end_hm[1], tzinfo=JST)
+                if end_dt <= start_dt:
+                    end_dt = start_dt + dt.timedelta(hours=1)
+            else:
+                end_dt = start_dt + dt.timedelta(hours=1)
+            start_str = start_dt.isoformat()
+            end_str = end_dt.isoformat()
+        else:
+            all_day = True
+            start_str = date_obj.isoformat()
+            end_str = (end_date_obj + dt.timedelta(days=1)).isoformat()
+
+        summary = f"[{category}] {title}"
+        body_lines = [
+            f"取得元: {'Classi' if source == 'classi' else 'ロイロノート' if source == 'loilo' else source}",
+            f"種別: {category}",
+        ]
+        if details:
+            body_lines.append(f"詳細: {details}")
+        if url:
+            body_lines.append(f"URL: {url}")
+
+        ev_obj = _make_desired_event(
+            sync_id=sync_id,
+            summary=summary,
+            body_lines=body_lines,
+            all_day=all_day,
+            start=start_str,
+            end=end_str,
+            color_id=colors.get("school_event"),
+            has_stable_id=has_stable,
+            source=source,
+            kind="event",
+            target_date=date_obj.isoformat(),
+        )
+
+        if sync_id not in existing_index:
+            matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
+            if matched_sid:
+                ev_obj = _rebind_sync_id(ev_obj, matched_sid)
+
+        if ev_obj["sync_id"] in claimed_sync_ids:
+            continue
+        claimed_sync_ids.add(ev_obj["sync_id"])
+        desired.append(ev_obj)
+
+    ms_cfg = config.get("morning_summary", {})
+    if ms_cfg.get("enabled", True):
+        sources_status = collected.get("sources") or {}
+        classi_st = sources_status.get("classi") or {}
+        loilo_st = sources_status.get("loilo") or {}
+        auth_needed = [
+            name
+            for name, st in (("Classi", classi_st), ("ロイロノート", loilo_st))
+            if st.get("status") == "auth_required"
+        ]
+        errors = [
+            f"{name}: {st.get('detail') or st.get('status')}"
+            for name, st in (("Classi", classi_st), ("ロイロノート", loilo_st))
+            if st.get("status") not in ("ok", None)
+        ]
+
+        summary_prefix = ms_cfg.get("title_prefix", "【朝の学校まとめ】")
+        if auth_needed:
+            summary_title = f"{summary_prefix}要再ログイン({', '.join(auth_needed)}) {summary_date}"
+            summary_color = colors.get("auth_alert")
+        else:
+            summary_title = f"{summary_prefix}{summary_date}"
+            summary_color = colors.get("morning_summary")
+
+        body_lines = [
+            f"対象日: {summary_date}",
+            f"Classi: {classi_st.get('status', 'unknown')}" + (f" ({classi_st['detail']})" if classi_st.get("detail") else ""),
+            f"ロイロノート: {loilo_st.get('status', 'unknown')}" + (f" ({loilo_st['detail']})" if loilo_st.get("detail") else ""),
+        ]
+        if auth_needed:
+            body_lines.append("")
+            body_lines.append("⚠ 再ログインが必要です。ターミナルで以下を実行してください:")
+            body_lines.append("HEADLESS=false node fetch_school.js --login-loilo")
+
+        pending_assignments = sorted(
+            [a for a in valid_assignments_for_digest if not a["submitted"]],
+            key=lambda x: (x["due_date"], x["due_time"], x["title"]),
+        )
+        body_lines.append("")
+        body_lines.append(f"■ 未提出課題 ({len(pending_assignments)}件)")
+        if pending_assignments:
+            for a in pending_assignments[:20]:
+                src_label = "Classi" if a["source"] == "classi" else "ロイロ" if a["source"] == "loilo" else a["source"]
+                subj = f"{a['subject']} / " if a["subject"] else ""
+                due = f"{a['due_date']} {a['due_time']}".strip()
+                body_lines.append(f"- [{src_label}] {subj}{a['title']} (期限: {due})")
+        else:
+            body_lines.append("- なし")
+
+        notices = list(collected.get("notices") or []) + demoted_event_notices
+        body_lines.append("")
+        body_lines.append(f"■ 学校連絡・お知らせ ({len(notices)}件)")
+        if notices:
+            for n in notices[:20]:
+                if not isinstance(n, dict):
+                    continue
+                src = _norm_text(n.get("source"))
+                src_label = "Classi" if src.lower() == "classi" else "ロイロ" if "loilo" in src.lower() else (src or "学校")
+                n_title = _norm_text(n.get("title")) or "(無題)"
+                n_sum = _norm_text(n.get("summary"))
+                n_date = _norm_text(n.get("posted_date"))
+                prefix = f"({n_date}) " if n_date else ""
+                line = f"- [{src_label}] {prefix}{n_title}"
+                if n_sum:
+                    line += f": {n_sum}"
+                body_lines.append(line)
+        else:
+            body_lines.append("- 新着なし")
+
+        if deferred_future_notes:
+            body_lines.append("")
+            body_lines.append(f"■ 同期期間外（+{config.get('sync_window_future_days', 90)}日より先・個別登録保留）")
+            for note in deferred_future_notes[:10]:
+                body_lines.append(f"- {note}")
+
+        if errors and not auth_needed:
+            body_lines.append("")
+            body_lines.append("■ 警告・エラー")
+            for e in errors:
+                body_lines.append(f"- {e}")
+
+        st_hm = _parse_hhmm(ms_cfg.get("start_time", "06:00")) or (6, 0)
+        en_hm = _parse_hhmm(ms_cfg.get("end_time", "06:30")) or (6, 30)
+        desired.append(
+            _make_desired_event(
+                sync_id=f"daily-summary:{summary_date}",
+                summary=summary_title,
+                body_lines=body_lines,
+                all_day=False,
+                start=_fmt_rfc3339(summary_date_obj, st_hm[0], st_hm[1]),
+                end=_fmt_rfc3339(summary_date_obj, en_hm[0], en_hm[1]),
+                color_id=summary_color,
+                has_stable_id=True,
+                source="daily-summary",
+                kind="summary",
+                target_date=summary_date,
+            )
+        )
+
+    return desired
+
+
+def _build_create_argv(cal_id: str, ev: Dict[str, Any]) -> List[str]:
+    argv = [
+        "gcalendar",
+        "mutate",
+        "create",
+        "--cal",
+        cal_id,
+        "--summary",
+        ev["summary"],
+        "--description",
+        ev["description"],
+        "--start",
+        ev["start"],
+        "--end",
+        ev["end"],
+        "--send-updates",
+        "none",
+    ]
+    if ev["all_day"]:
+        argv.append("--all-day")
+    if ev.get("color_id"):
+        argv.extend(["--color", str(ev["color_id"])])
+    return argv
+
+
+def _build_update_argv(cal_id: str, event_id: str, ev: Dict[str, Any], include_time: bool) -> List[str]:
+    argv = [
+        "gcalendar",
+        "mutate",
+        "update",
+        event_id,
+        "--cal",
+        cal_id,
+        "--summary",
+        ev["summary"],
+        "--description",
+        ev["description"],
+        "--send-updates",
+        "none",
+    ]
+    if include_time:
+        argv.extend(["--start", ev["start"], "--end", ev["end"]])
+    if ev.get("color_id"):
+        argv.extend(["--color", str(ev["color_id"])])
+    return argv
+
+
+def _build_delete_argv(cal_id: str, event_id: str) -> List[str]:
+    return ["gcalendar", "mutate", "delete", event_id, "--cal", cal_id, "--send-updates", "none"]
+
+
+def compute_sync_plan(
+    collected: Dict[str, Any],
+    existing_events: List[Dict[str, Any]],
+    config: Dict[str, Any],
+) -> Dict[str, Any]:
+    cal_id = _resolve_calendar_id(config)
+    existing_map = _index_existing_events(existing_events)
+    desired = build_desired_events(collected, config, existing_map=existing_map)
+
+    actions: List[Dict[str, Any]] = []
+    counts = {"create": 0, "update": 0, "replace": 0, "skip": 0}
+
+    for ev in desired:
+        sid = ev["sync_id"]
+        cur = existing_map.get(sid)
+        if not cur or not cur.get("event_id"):
+            counts["create"] += 1
+            actions.append(
+                {
+                    "action": "create",
+                    "sync_id": sid,
+                    "summary": ev["summary"],
+                    "commands": [_build_create_argv(cal_id, ev)],
+                }
+            )
+            continue
+
+        if cur.get("sync_hash") == ev["sync_hash"]:
+            counts["skip"] += 1
+            actions.append(
+                {
+                    "action": "skip",
+                    "sync_id": sid,
+                    "event_id": cur["event_id"],
+                    "summary": ev["summary"],
+                    "commands": [],
+                }
+            )
+            continue
+
+        if cur["all_day"] and ev["all_day"]:
+            if cur["start"] == ev["start"] and cur["end"] == ev["end"]:
+                counts["update"] += 1
+                actions.append(
+                    {
+                        "action": "update",
+                        "sync_id": sid,
+                        "event_id": cur["event_id"],
+                        "summary": ev["summary"],
+                        "commands": [_build_update_argv(cal_id, cur["event_id"], ev, include_time=False)],
+                    }
+                )
+            else:
+                counts["replace"] += 1
+                actions.append(
+                    {
+                        "action": "replace",
+                        "sync_id": sid,
+                        "old_event_id": cur["event_id"],
+                        "summary": ev["summary"],
+                        "commands": [
+                            _build_create_argv(cal_id, ev),
+                            _build_delete_argv(cal_id, cur["event_id"]),
+                        ],
+                    }
+                )
+        elif (not cur["all_day"]) and (not ev["all_day"]):
+            counts["update"] += 1
+            actions.append(
+                {
+                    "action": "update",
+                    "sync_id": sid,
+                    "event_id": cur["event_id"],
+                    "summary": ev["summary"],
+                    "commands": [_build_update_argv(cal_id, cur["event_id"], ev, include_time=True)],
+                }
+            )
+        else:
+            counts["replace"] += 1
+            actions.append(
+                {
+                    "action": "replace",
+                    "sync_id": sid,
+                    "old_event_id": cur["event_id"],
+                    "summary": ev["summary"],
+                    "commands": [
+                        _build_create_argv(cal_id, ev),
+                        _build_delete_argv(cal_id, cur["event_id"]),
+                    ],
+                }
+            )
+
+    return {
+        "calendar_id": cal_id,
+        "run_date": collected.get("run_date"),
+        "counts": counts,
+        "actions": actions,
+    }
+
+
+def render_shell_commands(plan: Dict[str, Any]) -> str:
+    lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
+    for item in plan.get("actions", []):
+        for argv in item.get("commands", []):
+            lines.append(" ".join(shlex.quote(arg) for arg in argv))
+    return "\n".join(lines) + "\n"
+
+
+def format_3lines_summary(data_dir: Path) -> str:
+    col_path = data_dir / "collected.json"
+    plan_path = data_dir / "sync_plan.json"
+
+    total_fetched = 0
+    unknown_dates: List[str] = []
+    auth_warn: List[str] = []
+
+    if col_path.exists():
+        try:
+            col = json.loads(col_path.read_text(encoding="utf-8"))
+            assignments = col.get("assignments") or []
+            events = col.get("events") or []
+            total_fetched = len(assignments) + len(events)
+            for a in assignments:
+                if isinstance(a, dict) and a.get("title") and not _parse_date(a.get("due_date")):
+                    unknown_dates.append(str(a.get("title")))
+            for ev in events:
+                if isinstance(ev, dict) and ev.get("title") and not _parse_date(ev.get("date")):
+                    unknown_dates.append(str(ev.get("title")))
+            for key, label in (("classi", "Classi"), ("loilo", "ロイロノート")):
+                st = (col.get("sources") or {}).get(key) or {}
+                if st.get("status") == "auth_required":
+                    auth_warn.append(f"{label}要再ログイン")
+                elif st.get("status") not in ("ok", None):
+                    auth_warn.append(f"{label}取得異常({st.get('status')})")
+        except Exception:
+            pass
+
+    created = 0
+    updated = 0
+    skipped = 0
+    changed_titles: List[str] = []
+    if plan_path.exists():
+        try:
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            counts = plan.get("counts") or {}
+            created = int(counts.get("create", 0))
+            updated = int(counts.get("update", 0)) + int(counts.get("replace", 0))
+            skipped = int(counts.get("skip", 0))
+            for item in plan.get("actions") or []:
+                if item.get("action") in ("create", "update", "replace") and item.get("summary"):
+                    changed_titles.append(str(item["summary"]))
+        except Exception:
+            pass
+
+    reg_part = f"{created}件" if updated == 0 else f"{created}件(更新{updated}件)"
+    line1 = f"取得: {total_fetched}件 / 新規登録: {reg_part} / 重複スキップ: {skipped}件"
+    line2 = "主な内容: " + (", ".join(changed_titles[:8]) if changed_titles else "新規予定なし")
+    checks = auth_warn[:]
+    if unknown_dates:
+        checks.append("日付不明: " + ", ".join(unknown_dates[:5]))
+    line3 = "要確認: " + (" / ".join(checks) if checks else "なし")
+    return f"{line1}\n{line2}\n{line3}"
+
+
+def summarize_run(data_dir: Path) -> str:
+    res_path = data_dir / "last_agy_result.json"
+    col_path = data_dir / "collected.json"
+    plan_path = data_dir / "sync_plan.json"
+
+    status = "UNKNOWN"
+    response_blob = ""
+    if res_path.exists():
+        try:
+            res = json.loads(res_path.read_text(encoding="utf-8"))
+            status = str(res.get("status", "UNKNOWN"))
+            response_blob = f"{res.get('response', '')}\n{res.get('error', '')}"
+        except Exception:
+            pass
+
+    if re.search(r"gcalendar/google needs authentication|needs authentication.*gcalendar|gcalendar.*401", response_blob, re.IGNORECASE):
+        return "要再認証: Google Calendar (agy で /plugin を開いて gcalendar に再サインインしてください)"
+
+    auth_warn: List[str] = []
+    if col_path.exists():
+        try:
+            col = json.loads(col_path.read_text(encoding="utf-8"))
+            for key, label in (("classi", "Classi"), ("loilo", "ロイロノート")):
+                if (col.get("sources") or {}).get(key, {}).get("status") == "auth_required":
+                    auth_warn.append(label)
+        except Exception:
+            pass
+
+    counts: Dict[str, int] = {}
+    if plan_path.exists():
+        try:
+            counts = json.loads(plan_path.read_text(encoding="utf-8")).get("counts", {})
+        except Exception:
+            pass
+
+    if auth_warn:
+        return f"要再ログイン: {', '.join(auth_warn)} (HEADLESS=false node fetch_school.js --login-loilo を実行してください)"
+    if status == "SUCCESS":
+        c = counts.get("create", 0)
+        u = counts.get("update", 0) + counts.get("replace", 0)
+        s = counts.get("skip", 0)
+        return f"同期完了: 新規{c}件 / 更新{u}件 / 変更なし{s}件"
+    return f"同期ステータス: {status}"
+
+
+def check_unchanged_scrape(data_dir: Path, config: Dict[str, Any], now_jst: Optional[dt.datetime] = None) -> Dict[str, Any]:
+    raw_path = data_dir / "raw_scrape.json"
+    state_path = data_dir / "last_synced_state.json"
+    window = compute_sync_window(config, now_jst=now_jst)
+    cur_summary_date = window["summary_date"]
+
+    if not raw_path.exists() or not state_path.exists():
+        return {"unchanged": False, "reason": "no_prior_state", "summary_date": cur_summary_date}
+    try:
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+        prev = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"unchanged": False, "reason": "corrupt_state", "summary_date": cur_summary_date}
+
+    cur_hash = raw.get("content_hash")
+    if not cur_hash:
+        return {"unchanged": False, "reason": "missing_content_hash", "summary_date": cur_summary_date}
+
+    if (raw.get("classi") or {}).get("status") != "ok" or (raw.get("loilo") or {}).get("status") != "ok":
+        return {"unchanged": False, "reason": "source_not_ok", "summary_date": cur_summary_date}
+
+    is_same = prev.get("content_hash") == cur_hash and prev.get("summary_date") == cur_summary_date
+    return {
+        "unchanged": is_same,
+        "content_hash": cur_hash,
+        "summary_date": cur_summary_date,
+        "prev_summary_date": prev.get("summary_date"),
+    }
+
+
+def record_synced_state(data_dir: Path, config: Dict[str, Any], now_jst: Optional[dt.datetime] = None) -> Dict[str, Any]:
+    raw_path = data_dir / "raw_scrape.json"
+    state_path = data_dir / "last_synced_state.json"
+    window = compute_sync_window(config, now_jst=now_jst)
+    content_hash = None
+    if raw_path.exists():
+        try:
+            raw = json.loads(raw_path.read_text(encoding="utf-8"))
+            if (raw.get("classi") or {}).get("status") != "ok" or (raw.get("loilo") or {}).get("status") != "ok":
+                return {"skipped": True, "reason": "source_not_ok", "summary_date": window["summary_date"]}
+            content_hash = raw.get("content_hash")
+        except Exception:
+            pass
+    payload = {
+        "content_hash": content_hash,
+        "summary_date": window["summary_date"],
+        "synced_at": window["now_jst"],
+    }
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return payload
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Plan idempotent gcalendar mutations from collected school data")
+    parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "config.json")
+    parser.add_argument("--collected", type=Path, default=PROJECT_ROOT / "data/collected.json")
+    parser.add_argument("--existing", type=Path, default=PROJECT_ROOT / "data/existing_events.json")
+    parser.add_argument("--out-plan", type=Path, default=PROJECT_ROOT / "data/sync_plan.json")
+    parser.add_argument("--out-sh", type=Path, default=PROJECT_ROOT / "data/sync_commands.sh")
+    parser.add_argument("--print-window", action="store_true", help="Print unified calendar sync window JSON and exit")
+    parser.add_argument("--print-3lines", action="store_true", help="Print 3-line summary for Muse output")
+    parser.add_argument("--summarize-run", action="store_true", help="Print a one-line notification summary for the latest run")
+    parser.add_argument("--check-unchanged", action="store_true", help="Exit 0 if raw_scrape content_hash & summary_date are unchanged, else exit 1")
+    parser.add_argument("--record-synced", action="store_true", help="Record current raw_scrape content_hash & summary_date as synced")
+    args = parser.parse_args(argv)
+
+    config = json.loads(args.config.read_text(encoding="utf-8"))
+    data_dir = args.collected.parent
+
+    if args.print_window:
+        print(json.dumps(compute_sync_window(config), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.print_3lines:
+        print(format_3lines_summary(data_dir))
+        return 0
+
+    if args.summarize_run:
+        print(summarize_run(data_dir))
+        return 0
+
+    if args.check_unchanged:
+        info = check_unchanged_scrape(data_dir, config)
+        print(json.dumps(info, ensure_ascii=False))
+        return 0 if info.get("unchanged") else 1
+
+    if args.record_synced:
+        rec = record_synced_state(data_dir, config)
+        print(json.dumps(rec, ensure_ascii=False))
+        return 0
+
+    collected = json.loads(args.collected.read_text(encoding="utf-8"))
+    existing_raw = args.existing.read_text(encoding="utf-8").strip()
+    existing_events = json.loads(existing_raw) if existing_raw else []
+    if not isinstance(existing_events, list):
+        raise ValueError("existing_events.json must contain a JSON array")
+
+    plan = compute_sync_plan(collected, existing_events, config)
+    args.out_plan.parent.mkdir(parents=True, exist_ok=True)
+    args.out_plan.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    args.out_sh.write_text(render_shell_commands(plan), encoding="utf-8")
+
+    print(json.dumps({"ok": True, "counts": plan["counts"], "out_plan": str(args.out_plan), "out_sh": str(args.out_sh)}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
