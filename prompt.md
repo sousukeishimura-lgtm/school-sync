@@ -23,6 +23,7 @@
      - `assignments`: 課題・提出物・未回答アンケート・未解答 Web テスト・長期休暇課題の配列
        - 各要素: `{ "source": "classi"|"loilo", "external_id": "...", "subject": "...", "title": "...", "due_date": "YYYY-MM-DD", "due_time": "HH:MM"|null, "submitted": true|false, "url": "...", "details": "..." }`
        - ロイロノートの「募集中の提出箱」は `school_raw.txt` 記載の `external_id`・`url`・`submitted`・`course`（→`subject`）・`title` を正確に転記する。
+       - ロイロノートの `deadline_text` 相対表現（`今日 HH:MM` → `run_date`、`明日 HH:MM` → `run_date + 1日`、`明後日` → `+2日`、`M月D日(...) HH:MM` → 該当する未来の `YYYY-MM-DD` と `HH:MM`）を正確に解決する。
      - `events`: 日時確定済みの行事・テスト・持ち物・時間割変更・補習の配列
        - 各要素: `{ "source": "classi"|"loilo", "external_id": "...", "category": "テスト"|"行事"|"持ち物"|"連絡", "title": "...", "date": "YYYY-MM-DD", "end_date": "YYYY-MM-DD"|null, "start_time": "HH:MM"|null, "end_time": "HH:MM"|null, "url": "...", "details": "..." }`
        - 挨拶文、終了済みの連絡、行動不要な一般案内は含めない。
@@ -35,7 +36,7 @@
 
 3. **差分プラン生成（重複チェック・更新判定）**
    - `python3 sync_planner.py` を実行して `data/sync_plan.json` と `data/sync_commands.sh` を生成する。
-   - 出力 JSON の `counts` で `create` / `update` / `replace` の合計が 1 件以上ある場合のみ `data/sync_commands.sh` を読み込む（すべて `skip` の場合は変更不要）。
+   - 出力 JSON の `counts` で `create` / `update` / `replace` / `delete` の合計が 1 件以上ある場合のみ `data/sync_commands.sh` を読み込む（すべて `skip` の場合は変更不要）。
 
 4. **`gcalendar` への反映（変更がある場合のみ）**
    - `data/sync_commands.sh` 内の `gcalendar mutate ...` 行を直接コマンド実行する（`bash sync_commands.sh` や Python subprocess 経由では `gcalendar` トークンが渡らない場合があるため、必ず `gcalendar mutate ...` を直接実行すること）。

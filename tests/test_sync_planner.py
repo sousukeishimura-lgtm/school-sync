@@ -212,6 +212,207 @@ class TestSyncPlanner(unittest.TestCase):
             sync_planner.record_synced_state(d, SAMPLE_CONFIG, now_jst=t1)
             self.assertTrue(sync_planner.check_unchanged_scrape(d, SAMPLE_CONFIG, now_jst=t1)["unchanged"])
 
+            t_evening = dt.datetime(2026, 12, 8, 21, 30, tzinfo=sync_planner.JST)
+            self.assertFalse(sync_planner.check_unchanged_scrape(d, SAMPLE_CONFIG, now_jst=t_evening)["unchanged"])
+
+    def test_drift_detection_and_utc_equivalence(self) -> None:
+        collected = {
+            "collected_at": "2026-12-08T06:00:00+09:00",
+            "run_date": "2026-12-08",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo",
+                    "external_id": "13067406-sub-64",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "L22WORKBOOk",
+                    "due_date": "2026-12-09",
+                    "due_time": "22:00",
+                    "submitted": False,
+                    "url": "https://loilonote.app/_/13067406/submissions/64",
+                    "details": "",
+                }
+            ],
+            "events": [
+                {
+                    "source": "classi",
+                    "external_id": "ev-utc",
+                    "category": "行事",
+                    "title": "面談",
+                    "date": "2026-12-10",
+                    "end_date": "2026-12-10",
+                    "start_time": "10:00",
+                    "end_time": "11:00",
+                    "url": "",
+                    "details": "",
+                }
+            ],
+            "notices": [],
+        }
+        desired = sync_planner.build_desired_events(collected, SAMPLE_CONFIG)
+        by_id = {d["sync_id"]: d for d in desired}
+        loilo_ev = by_id["loilo:assignment:13067406-sub-64"]
+        classi_ev = by_id["classi:event:ev-utc:2026-12-10"]
+        summary_ev = by_id["daily-summary:2026-12-08"]
+
+        existing = [
+            {
+                "id": "drifted_loilo",
+                "summary": loilo_ev["summary"],
+                "description": loilo_ev["description"],
+                # Same hash in description, but calendar start/end drifted +1 day!
+                "start": {"dateTime": "2026-12-10T21:30:00+09:00"},
+                "end": {"dateTime": "2026-12-10T22:00:00+09:00"},
+                "colorId": "6",
+            },
+            {
+                "id": "utc_equiv_event",
+                "summary": classi_ev["summary"],
+                "description": classi_ev["description"],
+                # Same instant expressed in UTC Z
+                "start": {"dateTime": "2026-12-10T01:00:00Z"},
+                "end": {"dateTime": "2026-12-10T02:00:00Z"},
+                "colorId": "2",
+            },
+            {
+                "id": "sum_evt",
+                "summary": summary_ev["summary"],
+                "description": summary_ev["description"],
+                "start": {"dateTime": summary_ev["start"]},
+                "end": {"dateTime": summary_ev["end"]},
+                "colorId": "9",
+            },
+        ]
+        plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
+        actions = {a["sync_id"]: a for a in plan["actions"]}
+        self.assertEqual(actions["loilo:assignment:13067406-sub-64"]["action"], "update")
+        self.assertEqual(actions["classi:event:ev-utc:2026-12-10"]["action"], "skip")
+        self.assertEqual(actions["daily-summary:2026-12-08"]["action"], "skip")
+
+    def test_duplicate_sync_id_cleanup_and_container_url_collisions(self) -> None:
+        collected = {
+            "collected_at": "2026-12-08T06:00:00+09:00",
+            "run_date": "2026-12-08",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "classi",
+                    "external_id": "",
+                    "subject": "国語",
+                    "title": "冬休み課題A",
+                    "due_date": "2027-01-12",
+                    "due_time": None,
+                    "submitted": False,
+                    "url": "https://platform.classi.jp/group2/2282567",
+                    "details": "A",
+                },
+                {
+                    "source": "classi",
+                    "external_id": "",
+                    "subject": "英語",
+                    "title": "冬休み課題B",
+                    "due_date": "2027-01-13",
+                    "due_time": None,
+                    "submitted": False,
+                    "url": "https://platform.classi.jp/group2/2282567",
+                    "details": "B",
+                },
+            ],
+            "events": [
+                {
+                    "source": "classi",
+                    "external_id": "",
+                    "category": "行事",
+                    "title": "4限授業+出張講義",
+                    "date": "2026-12-10",
+                    "end_date": "2026-12-10",
+                    "start_time": None,
+                    "end_time": None,
+                    "url": "https://platform.classi.jp/group2/2267144",
+                    "details": "",
+                },
+                {
+                    "source": "classi",
+                    "external_id": "",
+                    "category": "行事",
+                    "title": "4限授業+出張講義",
+                    "date": "2026-12-10",
+                    "end_date": "2026-12-10",
+                    "start_time": None,
+                    "end_time": None,
+                    "url": "https://platform.classi.jp/group2/2267144",
+                    "details": "",
+                },
+                {
+                    "source": "classi",
+                    "external_id": "",
+                    "category": "持ち物",
+                    "title": "座席表持参",
+                    "date": "2026-12-10",
+                    "end_date": "2026-12-10",
+                    "start_time": None,
+                    "end_time": None,
+                    "url": "https://platform.classi.jp/group2/2267144",
+                    "details": "",
+                },
+            ],
+            "notices": [],
+        }
+        desired = sync_planner.build_desired_events(collected, SAMPLE_CONFIG)
+        # 2 distinct assignments + 2 distinct events (duplicate collapsed) + 1 daily summary = 5
+        self.assertEqual(len(desired), 5)
+
+        ev0 = desired[0]
+        existing = [
+            {
+                "id": "dup_keep",
+                "summary": ev0["summary"],
+                "description": ev0["description"],
+                "start": {"date": ev0["start"]},
+                "end": {"date": ev0["end"]},
+            },
+            {
+                "id": "dup_extra",
+                "summary": ev0["summary"],
+                "description": ev0["description"],
+                "start": {"date": ev0["start"]},
+                "end": {"date": ev0["end"]},
+            },
+        ]
+        plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
+        self.assertEqual(plan["counts"].get("delete"), 1)
+        del_cmds = [a for a in plan["actions"] if a["action"] == "delete"]
+        self.assertEqual(del_cmds[0]["event_id"], "dup_extra")
+
+    def test_auth_needed_source_specific_messages_and_partial_failure(self) -> None:
+        existing = [
+            {
+                "id": "classi_keep",
+                "summary": "[Classi課題] 数学I: 既登録課題",
+                "description": "詳細\n\n[school-sync-id: classi:assignment:hw-999]\n[school-sync-hash: 1234567890ab]",
+                "start": {"date": "2026-12-15"},
+                "end": {"date": "2026-12-16"},
+            }
+        ]
+        collected = {
+            "collected_at": "2026-12-08T06:00:30+09:00",
+            "run_date": "2026-12-08",
+            "sources": {
+                "classi": {"status": "auth_required", "detail": "Redirected to id.classi.jp"},
+                "loilo": {"status": "ok", "detail": "21科目巡回"},
+            },
+            "assignments": [],
+            "events": [],
+            "notices": [],
+        }
+        plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
+        for act in plan["actions"]:
+            for cmd in act["commands"]:
+                self.assertNotIn("delete", cmd)
+        desc = plan["actions"][0]["commands"][0][plan["actions"][0]["commands"][0].index("--description") + 1]
+        self.assertIn("CLASSI_ID / CLASSI_PASS", desc)
+        self.assertNotIn("--login-loilo", desc)
+
 
 if __name__ == "__main__":
     unittest.main()

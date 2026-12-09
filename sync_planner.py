@@ -258,7 +258,7 @@ def _make_desired_event(
     }
 
 
-def _rebind_sync_id(ev: Dict[str, Any], new_sync_id: str) -> Dict[str, Any]:
+def _rebind_sync_id(ev: Dict[str, Any], new_sync_id: str, *, has_stable_id: bool = True) -> Dict[str, Any]:
     return _make_desired_event(
         sync_id=new_sync_id,
         summary=ev["summary"],
@@ -267,7 +267,7 @@ def _rebind_sync_id(ev: Dict[str, Any], new_sync_id: str) -> Dict[str, Any]:
         start=ev["start"],
         end=ev["end"],
         color_id=ev["color_id"],
-        has_stable_id=True,
+        has_stable_id=has_stable_id,
         source=ev["source"],
         kind=ev["kind"],
         target_date=ev["target_date"],
@@ -291,7 +291,7 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
         end_val = end_obj.get("date") if is_all_day else end_obj.get("dateTime")
         event_date = start_val[:10] if isinstance(start_val, str) and len(start_val) >= 10 else None
         parts = sync_id.split(":", 2)
-        indexed[sync_id] = {
+        entry = {
             "event_id": ev.get("id"),
             "sync_id": sync_id,
             "sync_hash": sync_hash,
@@ -302,9 +302,70 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
             "end": end_val,
             "date": event_date,
             "summary": ev.get("summary") or "",
+            "color_id": str(ev.get("colorId") or ""),
+            "has_color_id": "colorId" in ev,
             "fuzzy_title": _normalize_for_fuzzy(ev.get("summary")),
+            "_extra_entries": [],
         }
+        if sync_id in indexed:
+            if entry["event_id"]:
+                indexed[sync_id]["_extra_entries"].append(entry)
+        else:
+            indexed[sync_id] = entry
     return indexed
+
+
+def _existing_matches_desired(cur: Dict[str, Any], ev: Dict[str, Any]) -> bool:
+    """Verify payload hash and actual calendar start/end/summary/color match."""
+    if cur.get("sync_hash") != ev.get("sync_hash"):
+        return False
+    if bool(cur.get("all_day")) != bool(ev.get("all_day")):
+        return False
+    if (cur.get("summary") or "") != (ev.get("summary") or ""):
+        return False
+    if cur.get("has_color_id") and ev.get("color_id") and str(cur.get("color_id") or "") != str(ev["color_id"]):
+        return False
+    if ev.get("all_day"):
+        return cur.get("start") == ev.get("start") and cur.get("end") == ev.get("end")
+
+    cur_s = _parse_datetime_jst(cur.get("start"))
+    ev_s = _parse_datetime_jst(ev.get("start"))
+    cur_e = _parse_datetime_jst(cur.get("end"))
+    ev_e = _parse_datetime_jst(ev.get("end"))
+    if cur_s and ev_s and cur_e and ev_e:
+        return cur_s == ev_s and cur_e == ev_e
+    return cur.get("start") == ev.get("start") and cur.get("end") == ev.get("end")
+
+
+def _claim_desired_event(
+    *,
+    ev_obj: Dict[str, Any],
+    fallback_sync_id: str,
+    signature: Tuple[str, str, str],
+    existing_index: Dict[str, Dict[str, Any]],
+    claimed_sync_ids: set[str],
+    claimed_signatures: set[Tuple[str, str, str]],
+    fuzzy_threshold: float,
+    desired: List[Dict[str, Any]],
+) -> None:
+    """Deduplicate identical items and disambiguate colliding container sync_ids."""
+    if signature in claimed_signatures:
+        return
+    if ev_obj["sync_id"] not in existing_index:
+        matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
+        if matched_sid:
+            ev_obj = _rebind_sync_id(ev_obj, matched_sid)
+    if ev_obj["sync_id"] in claimed_sync_ids:
+        ev_obj = _rebind_sync_id(ev_obj, fallback_sync_id, has_stable_id=ev_obj["has_stable_id"])
+        if ev_obj["sync_id"] not in existing_index:
+            matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
+            if matched_sid:
+                ev_obj = _rebind_sync_id(ev_obj, matched_sid)
+        if ev_obj["sync_id"] in claimed_sync_ids:
+            return
+    claimed_signatures.add(signature)
+    claimed_sync_ids.add(ev_obj["sync_id"])
+    desired.append(ev_obj)
 
 
 def _find_fuzzy_existing_match(
@@ -375,6 +436,7 @@ def build_desired_events(
 
     desired: List[Dict[str, Any]] = []
     claimed_sync_ids: set[str] = set()
+    claimed_signatures: set[Tuple[str, str, str]] = set()
     deferred_future_notes: List[str] = []
     demoted_event_notices: List[Dict[str, Any]] = []
 
@@ -394,7 +456,7 @@ def build_desired_events(
         submitted = bool(item.get("submitted", False))
         due_time = _parse_hhmm(item.get("due_time"))
         url = _norm_text(item.get("url"))
-        details = _norm_text(item.get("details"))
+        details = _norm_text(item.get("details") or item.get("notes"))
 
         valid_assignments_for_digest.append(
             {
@@ -473,15 +535,16 @@ def build_desired_events(
             target_date=due_date_obj.isoformat(),
         )
 
-        if sync_id not in existing_index:
-            matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
-            if matched_sid:
-                ev_obj = _rebind_sync_id(ev_obj, matched_sid)
-
-        if ev_obj["sync_id"] in claimed_sync_ids:
-            continue
-        claimed_sync_ids.add(ev_obj["sync_id"])
-        desired.append(ev_obj)
+        _claim_desired_event(
+            ev_obj=ev_obj,
+            fallback_sync_id=f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(title), due_date_obj.isoformat())}",
+            signature=("assignment", due_date_obj.isoformat(), _normalize_for_fuzzy(f"{subject} {title}")),
+            existing_index=existing_index,
+            claimed_sync_ids=claimed_sync_ids,
+            claimed_signatures=claimed_signatures,
+            fuzzy_threshold=fuzzy_threshold,
+            desired=desired,
+        )
 
     events = collected.get("events") or []
     for item in events:
@@ -506,7 +569,7 @@ def build_desired_events(
         ext_id = _norm_text(item.get("external_id"))
         url = _norm_text(item.get("url"))
         url_id = extract_url_stable_id(url)
-        details = _norm_text(item.get("details"))
+        details = _norm_text(item.get("details") or item.get("notes"))
 
         if ext_id:
             sync_id = f"{source}:event:{_slug_id(ext_id)}:{date_obj.isoformat()}"
@@ -571,15 +634,16 @@ def build_desired_events(
             target_date=date_obj.isoformat(),
         )
 
-        if sync_id not in existing_index:
-            matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
-            if matched_sid:
-                ev_obj = _rebind_sync_id(ev_obj, matched_sid)
-
-        if ev_obj["sync_id"] in claimed_sync_ids:
-            continue
-        claimed_sync_ids.add(ev_obj["sync_id"])
-        desired.append(ev_obj)
+        _claim_desired_event(
+            ev_obj=ev_obj,
+            fallback_sync_id=f"{source}:event:{_stable_hash(source, _normalize_for_fuzzy(title), date_obj.isoformat())}",
+            signature=("event", date_obj.isoformat(), _normalize_for_fuzzy(title)),
+            existing_index=existing_index,
+            claimed_sync_ids=claimed_sync_ids,
+            claimed_signatures=claimed_signatures,
+            fuzzy_threshold=fuzzy_threshold,
+            desired=desired,
+        )
 
     ms_cfg = config.get("morning_summary", {})
     if ms_cfg.get("enabled", True):
@@ -612,8 +676,11 @@ def build_desired_events(
         ]
         if auth_needed:
             body_lines.append("")
-            body_lines.append("⚠ 再ログインが必要です。ターミナルで以下を実行してください:")
-            body_lines.append("HEADLESS=false node fetch_school.js --login-loilo")
+            body_lines.append("⚠ 再ログインが必要です。以下を確認してください:")
+            if "Classi" in auth_needed:
+                body_lines.append("- Classi: .env の CLASSI_ID / CLASSI_PASS を確認")
+            if "ロイロノート" in auth_needed:
+                body_lines.append("- ロイロノート: HEADLESS=false node fetch_school.js --login-loilo")
 
         pending_assignments = sorted(
             [a for a in valid_assignments_for_digest if not a["submitted"]],
@@ -640,8 +707,8 @@ def build_desired_events(
                 src = _norm_text(n.get("source"))
                 src_label = "Classi" if src.lower() == "classi" else "ロイロ" if "loilo" in src.lower() else (src or "学校")
                 n_title = _norm_text(n.get("title")) or "(無題)"
-                n_sum = _norm_text(n.get("summary"))
-                n_date = _norm_text(n.get("posted_date"))
+                n_sum = _norm_text(n.get("summary") or n.get("notes"))
+                n_date = _norm_text(n.get("posted_date") or n.get("date"))
                 prefix = f"({n_date}) " if n_date else ""
                 line = f"- [{src_label}] {prefix}{n_title}"
                 if n_sum:
@@ -761,7 +828,16 @@ def compute_sync_plan(
             )
             continue
 
-        if cur.get("sync_hash") == ev["sync_hash"]:
+        extras = list(cur.get("_extra_entries") or [])
+        candidates = [cur] + extras
+        matched_cur = next((c for c in candidates if _existing_matches_desired(c, ev)), None)
+        if matched_cur:
+            cur = matched_cur
+        duplicates_to_delete = [
+            c for c in candidates if c.get("event_id") and c.get("event_id") != cur.get("event_id")
+        ]
+
+        if _existing_matches_desired(cur, ev):
             counts["skip"] += 1
             actions.append(
                 {
@@ -772,9 +848,7 @@ def compute_sync_plan(
                     "commands": [],
                 }
             )
-            continue
-
-        if cur["all_day"] and ev["all_day"]:
+        elif cur["all_day"] and ev["all_day"]:
             if cur["start"] == ev["start"] and cur["end"] == ev["end"]:
                 counts["update"] += 1
                 actions.append(
@@ -826,6 +900,18 @@ def compute_sync_plan(
                 }
             )
 
+        for dup in duplicates_to_delete:
+            counts["delete"] = counts.get("delete", 0) + 1
+            actions.append(
+                {
+                    "action": "delete",
+                    "sync_id": sid,
+                    "event_id": dup["event_id"],
+                    "summary": dup.get("summary") or ev["summary"],
+                    "commands": [_build_delete_argv(cal_id, dup["event_id"])],
+                }
+            )
+
     return {
         "calendar_id": cal_id,
         "run_date": collected.get("run_date"),
@@ -873,6 +959,7 @@ def format_3lines_summary(data_dir: Path) -> str:
 
     created = 0
     updated = 0
+    deleted = 0
     skipped = 0
     changed_titles: List[str] = []
     if plan_path.exists():
@@ -881,6 +968,7 @@ def format_3lines_summary(data_dir: Path) -> str:
             counts = plan.get("counts") or {}
             created = int(counts.get("create", 0))
             updated = int(counts.get("update", 0)) + int(counts.get("replace", 0))
+            deleted = int(counts.get("delete", 0))
             skipped = int(counts.get("skip", 0))
             for item in plan.get("actions") or []:
                 if item.get("action") in ("create", "update", "replace") and item.get("summary"):
@@ -888,7 +976,12 @@ def format_3lines_summary(data_dir: Path) -> str:
         except Exception:
             pass
 
-    reg_part = f"{created}件" if updated == 0 else f"{created}件(更新{updated}件)"
+    mods: List[str] = []
+    if updated > 0:
+        mods.append(f"更新{updated}件")
+    if deleted > 0:
+        mods.append(f"重複削除{deleted}件")
+    reg_part = f"{created}件" if not mods else f"{created}件({'/'.join(mods)})"
     line1 = f"取得: {total_fetched}件 / 新規登録: {reg_part} / 重複スキップ: {skipped}件"
     line2 = "主な内容: " + (", ".join(changed_titles[:8]) if changed_titles else "新規予定なし")
     checks = auth_warn[:]
@@ -934,7 +1027,12 @@ def summarize_run(data_dir: Path) -> str:
             pass
 
     if auth_warn:
-        return f"要再ログイン: {', '.join(auth_warn)} (HEADLESS=false node fetch_school.js --login-loilo を実行してください)"
+        hints = []
+        if "Classi" in auth_warn:
+            hints.append(".env の CLASSI_ID/CLASSI_PASS を確認")
+        if "ロイロノート" in auth_warn:
+            hints.append("HEADLESS=false node fetch_school.js --login-loilo を実行")
+        return f"要再ログイン: {', '.join(auth_warn)} ({' / '.join(hints)})"
     if status == "SUCCESS":
         c = counts.get("create", 0)
         u = counts.get("update", 0) + counts.get("replace", 0)

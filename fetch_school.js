@@ -491,6 +491,18 @@ async function fetchClassi(page, creds, smokeOnly) {
   }
 
   const visitedSections = ['ホーム'];
+  try {
+    const homeSnap = await page.evaluate(() => ({
+      url: location.href,
+      text: (document.body?.innerText || '').slice(0, 4500),
+    }));
+    const homeText = cleanClassiText(homeSnap.text).slice(0, 3000);
+    if (homeText) {
+      result.sections.home = { url: homeSnap.url, text: homeText };
+    }
+  } catch (err) {
+    result.sections.home = { url: URLS.CLASSI_HOME, error: String(err.message || err) };
+  }
   for (const [key, url, waitMs, maxChars] of URLS.CLASSI_SECTIONS) {
     try {
       await navigateSettled(page, url, waitMs);
@@ -515,7 +527,7 @@ async function fetchClassi(page, creds, smokeOnly) {
     const feedData = await page.evaluate(
       async ({ moreText, linkSelector }) => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-        for (let round = 0; round < 12; round++) {
+        for (let round = 0; round < 20; round++) {
           const more = Array.from(document.querySelectorAll('a, button, span')).find(
             (el) => el.textContent && el.textContent.trim() === moreText && el.offsetParent !== null
           );
@@ -706,6 +718,19 @@ async function fetchLoilo(page, context, creds, options = {}) {
 
   result.student_name = courseList.studentName || '';
   const total = (courseList.items || []).length;
+  if (total === 0) {
+    const curAuth = await inspectAuthPage(page).catch(() => ({ url: page.url(), inputs: [], hasCaptcha: false, has2fa: false }));
+    if (isLoiLoLoginUrl(curAuth.url) || curAuth.inputs.some((i) => i.type === 'password')) {
+      result.status = 'auth_required';
+      result.logged_in = false;
+      result.final_url = curAuth.url;
+      result.detail = `Login screen detected (${curAuth.url}) (HEADLESS=false node fetch_school.js --login-loilo で再ログイン可能)`;
+      return result;
+    }
+    result.status = 'error';
+    result.detail = '0科目しか取得できませんでした（UI読み込み未完了または画面変更の可能性）';
+    return result;
+  }
 
   for (let i = 0; i < total; i++) {
     const meta = courseList.items[i];
@@ -762,7 +787,12 @@ async function fetchLoilo(page, context, creds, options = {}) {
             await wait(450);
           }
           const boxEl = Array.from(document.querySelectorAll('*')).find(
-            (el) => el.children.length === 0 && el.textContent && el.textContent.trim() === targetTitle
+            (el) =>
+              el.children.length === 0 &&
+              el.offsetParent !== null &&
+              !el.closest('.courseListItem, .courseMenu, .courseMenuTab') &&
+              el.textContent &&
+              el.textContent.trim() === targetTitle
           );
           if (boxEl) {
             boxEl.click();
@@ -791,7 +821,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
         );
         if (nameIdx >= 0 && nameIdx + 1 < lines.length) {
           const nextLine = lines[nameIdx + 1];
-          if (/\d{1,2}月\d{1,2}日|\d{1,2}:\d{2}/.test(nextLine)) {
+          if (/\d{1,2}月\d{1,2}日|\d{1,2}:\d{2}|提出済|提出完了/.test(nextLine)) {
             submitted = true;
           }
         }
@@ -923,6 +953,9 @@ async function main() {
     }
 
     const classi = await fetchClassi(page, creds, SMOKE_ONLY);
+    if (classi.logged_in) {
+      await saveStorageStateSecure(context);
+    }
     const loilo = await fetchLoilo(page, context, creds, { smokeOnly: SMOKE_ONLY });
 
     if (SMOKE_ONLY) {

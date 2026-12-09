@@ -65,6 +65,10 @@ test('formatSchoolRawText includes required metadata and active submissions', ()
       detail: '巡回完了',
       final_url: 'https://platform.classi.jp/',
       sections: {
+        home: {
+          url: 'https://platform.classi.jp/',
+          text: '本日の予定',
+        },
         group2_feed: {
           url: 'https://platform.classi.jp/group2/',
           groups: [{ text: '1年2組', href: 'https://platform.classi.jp/group2/12345' }],
@@ -92,5 +96,6 @@ test('formatSchoolRawText includes required metadata and active submissions', ()
   });
   assert.match(text, /external_id: 100-sub-200/);
   assert.match(text, /https:\/\/platform\.classi\.jp\/group2\/12345/);
+  assert.match(text, /本日の予定/);
   assert.match(text, /連絡本文/);
 });

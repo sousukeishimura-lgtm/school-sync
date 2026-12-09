@@ -92,6 +92,26 @@ fi
 
 echo "=== 実行開始: $(date '+%Y-%m-%d %H:%M:%S') ==="
 
+if [ -x /usr/bin/caffeinate ]; then
+  /usr/bin/caffeinate -i -w "$$" >/dev/null 2>&1 &
+fi
+
+if [ "${WAIT_NETWORK_SEC:-0}" -gt 0 ] 2>/dev/null && command -v curl >/dev/null 2>&1; then
+  NET_DEADLINE=$(( $(date +%s) + WAIT_NETWORK_SEC ))
+  NET_READY=0
+  while [ "$(date +%s)" -lt "$NET_DEADLINE" ]; do
+    if curl -fsS --max-time 3 "https://www.googleapis.com/generate_204" >/dev/null 2>&1; then
+      NET_READY=1
+      break
+    fi
+    sleep 3
+  done
+  if [ "$NET_READY" -ne 1 ]; then
+    echo "ERROR: Network unreachable after ${WAIT_NETWORK_SEC}s"
+    exit 1
+  fi
+fi
+
 # 第1段: .env を読んで情報抽出のみ実施（ID/PWをLLMに渡さない）
 node "$BASE_DIR/fetch_school.js"
 
@@ -134,6 +154,11 @@ if [ "$SKIPPED_UNCHANGED" -eq 0 ]; then
 
   if [ ! -f "$BASE_DIR/data/sync_plan.json" ]; then
     echo "ERROR: sync_plan.json was not generated"
+    exit 1
+  fi
+
+  if grep -qiE 'violates the current security policy|gcalendar.*(failed|error|denied)' "$LATEST_LOG"; then
+    echo "ERROR: Google Calendar mutation error detected in log"
     exit 1
   fi
 
