@@ -3,6 +3,7 @@
 
 # 入力ファイルとアクセス制限（厳守）
 - 読み込んでよいファイルは **`data/school_raw.txt`**、および（既存の項目ID・タイトルを維持する場合の）前回 **`data/collected.json`**、変更がある場合のみの **`data/sync_commands.sh`** のみです。
+- **主要考慮材料として `docs/timetable-2026.md`（2026年度 1年2組 時間割）も読み込んでよい**。科目名の正規化・担当教員の照合、「○限」表記の時刻変換、テスト・提出物と当日の授業の結び付け、時間割変更連絡の差分解釈に使うこと。
 - **`.env`、`data/loilo_state.json`、`data/raw_scrape.json`、`logs/` 配下のファイルには一切アクセスしないでください。**
 - **ブラウザ操作は一切不要です。** 最短ターン数で以下の手順を完了してください。
 
@@ -10,6 +11,7 @@
 1. **ウィンドウ取得と入力読み込み（並列実行可）**
    - `python3 sync_planner.py --print-window` を実行して `calendar_id`・`existing_events_cmd`・`time_min`・`time_max`・`run_date`・`summary_date` を取得する。
    - `data/school_raw.txt` を読み込む。
+   - `docs/timetable-2026.md` を読み込み、科目・担当・時程の照合材料にする。
    - 前回の `data/collected.json` が存在する場合は読み込み、変化していない項目の `external_id`・`category`・`title`・`details`・`url` をそのまま維持する（言い換えによる不要更新を防ぐため）。
 
 2. **既存カレンダー取得と `data/collected.json` 生成**
