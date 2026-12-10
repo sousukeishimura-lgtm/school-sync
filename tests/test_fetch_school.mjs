@@ -9,6 +9,8 @@ const {
   parseLoiLoActiveBoxes,
   isRecentTimelineEntry,
   formatSchoolRawText,
+  buildProxyConfig,
+  buildLaunchOptions,
 } = require('../fetch_school.js');
 
 test('cleanClassiText strips footer and copyright boilerplate', () => {
@@ -98,4 +100,84 @@ test('formatSchoolRawText includes required metadata and active submissions', ()
   assert.match(text, /https:\/\/platform\.classi\.jp\/group2\/12345/);
   assert.match(text, /本日の予定/);
   assert.match(text, /連絡本文/);
+});
+
+test('buildProxyConfig returns undefined when proxy env vars are absent', () => {
+  assert.equal(buildProxyConfig({}), undefined);
+  assert.equal(buildProxyConfig({ HTTPS_PROXY: '   ', http_proxy: '' }), undefined);
+  assert.deepEqual(buildLaunchOptions({}, true), { headless: true });
+});
+
+test('buildProxyConfig parses unauthenticated proxy URL and omits auth fields', () => {
+  const cfg = buildProxyConfig({
+    http_proxy: 'http://proxy.internal:3128/',
+  });
+  assert.deepEqual(cfg, {
+    server: 'http://proxy.internal:3128',
+  });
+  assert.equal('username' in cfg, false);
+  assert.equal('password' in cfg, false);
+  assert.equal('bypass' in cfg, false);
+});
+
+test('buildProxyConfig parses authenticated HTTPS_PROXY, decodes credentials, and normalizes NO_PROXY', () => {
+  const cfg = buildProxyConfig({
+    HTTPS_PROXY: 'http://user%40corp:p%40ss%3A123%2F@proxy.example.com:8080',
+    HTTP_PROXY: 'http://fallback.example.com:8080',
+    no_proxy: ' localhost, 127.0.0.1 , .internal ',
+  });
+  assert.deepEqual(cfg, {
+    server: 'http://proxy.example.com:8080',
+    username: 'user@corp',
+    password: 'p@ss:123/',
+    bypass: 'localhost,127.0.0.1,.internal',
+  });
+
+  const opts = buildLaunchOptions(
+    {
+      https_proxy: 'socks5://alice:secret@10.0.0.2:1080',
+      NO_PROXY: 'localhost,.local',
+    },
+    false
+  );
+  assert.deepEqual(opts, {
+    headless: false,
+    proxy: {
+      server: 'socks5://10.0.0.2:1080',
+      username: 'alice',
+      password: 'secret',
+      bypass: 'localhost,.local',
+    },
+  });
+});
+
+test('buildProxyConfig handles scheme-less proxy host and falls back safely on invalid URL', () => {
+  assert.deepEqual(buildProxyConfig({ HTTP_PROXY: 'proxy.local:8888' }), {
+    server: 'http://proxy.local:8888',
+  });
+
+  // Invalid HTTPS_PROXY is safely skipped and falls back to valid HTTP_PROXY or undefined
+  assert.deepEqual(
+    buildProxyConfig({
+      HTTPS_PROXY: 'http://[::1',
+      HTTP_PROXY: 'http://backup.local:3128',
+    }),
+    { server: 'http://backup.local:3128' }
+  );
+  assert.deepEqual(buildProxyConfig({ HTTPS_PROXY: 'socks5h://10.0.0.2:1080' }), {
+    server: 'socks5://10.0.0.2:1080',
+  });
+  assert.equal(buildProxyConfig({ HTTPS_PROXY: 'ftp://proxy.local:21' }), undefined);
+  assert.equal(buildProxyConfig({ HTTPS_PROXY: 'http://bad host name' }), undefined);
+  assert.deepEqual(
+    buildProxyConfig({
+      HTTPS_PROXY: 'http://proxy.local:3128',
+      NO_PROXY: '   ',
+      no_proxy: 'localhost, .internal',
+    }),
+    {
+      server: 'http://proxy.local:3128',
+      bypass: 'localhost,.internal',
+    }
+  );
 });

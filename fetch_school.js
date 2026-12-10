@@ -870,25 +870,121 @@ async function fetchLoilo(page, context, creds, options = {}) {
   return result;
 }
 
+const SUPPORTED_PROXY_PROTOCOLS = new Set([
+  'http:',
+  'https:',
+  'socks4:',
+  'socks4a:',
+  'socks5:',
+  'socks5h:',
+]);
+
+function safeDecodeURIComponent(value) {
+  if (!value) return '';
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function buildProxyConfig(env = process.env) {
+  const candidates = [
+    env.HTTPS_PROXY,
+    env.https_proxy,
+    env.HTTP_PROXY,
+    env.http_proxy,
+  ];
+
+  let parsedProxy = null;
+  for (const rawCandidate of candidates) {
+    const trimmed = String(rawCandidate || '').trim();
+    if (!trimmed) continue;
+
+    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+      ? trimmed
+      : `http://${trimmed}`;
+
+    try {
+      const parsed = new URL(withScheme);
+      if (!parsed.hostname || !SUPPORTED_PROXY_PROTOCOLS.has(parsed.protocol)) {
+        console.warn('WARN: 非対応または不正なプロキシURLのためスキップします。');
+        continue;
+      }
+      parsedProxy = parsed;
+      break;
+    } catch {
+      console.warn('WARN: プロキシURLの解析に失敗したためスキップします。');
+    }
+  }
+
+  if (!parsedProxy) {
+    return undefined;
+  }
+
+  const normalizedProtocol =
+    parsedProxy.protocol === 'socks5h:'
+      ? 'socks5:'
+      : parsedProxy.protocol === 'socks4a:'
+        ? 'socks4:'
+        : parsedProxy.protocol;
+
+  const proxy = {
+    server: `${normalizedProtocol}//${parsedProxy.host}`,
+  };
+
+  if (parsedProxy.username !== '') {
+    proxy.username = safeDecodeURIComponent(parsedProxy.username);
+  }
+  if (parsedProxy.password !== '') {
+    proxy.password = safeDecodeURIComponent(parsedProxy.password);
+  }
+
+  const rawBypass = String(env.NO_PROXY || '').trim() || String(env.no_proxy || '').trim();
+  if (rawBypass) {
+    const bypass = rawBypass
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .join(',');
+    if (bypass) {
+      proxy.bypass = bypass;
+    }
+  }
+
+  return proxy;
+}
+
+function buildLaunchOptions(env = process.env, headless = HEADLESS) {
+  const options = { headless };
+  const proxy = buildProxyConfig(env);
+  if (proxy) {
+    options.proxy = proxy;
+  }
+  return options;
+}
+
 async function launchBrowser() {
+  const baseOptions = buildLaunchOptions(process.env, HEADLESS);
+
   if (process.env.PLAYWRIGHT_EXECUTABLE_PATH) {
     return chromium.launch({
-      headless: HEADLESS,
+      ...baseOptions,
       executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH,
     });
   }
   if (process.env.PLAYWRIGHT_CHANNEL) {
     return chromium.launch({
-      headless: HEADLESS,
+      ...baseOptions,
       channel: process.env.PLAYWRIGHT_CHANNEL,
     });
   }
   try {
-    return await chromium.launch({ headless: HEADLESS });
+    return await chromium.launch(baseOptions);
   } catch (err) {
     // macOS 13 等で Playwright 同梱 Chromium が未導入の場合はシステム Chrome へフォールバック
     try {
-      return await chromium.launch({ headless: HEADLESS, channel: 'chrome' });
+      return await chromium.launch({ ...baseOptions, channel: 'chrome' });
     } catch {
       throw err;
     }
@@ -1027,4 +1123,6 @@ module.exports = {
   parseLoiLoActiveBoxes,
   isRecentTimelineEntry,
   formatSchoolRawText,
+  buildProxyConfig,
+  buildLaunchOptions,
 };
