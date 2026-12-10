@@ -42,9 +42,11 @@ const SELECTORS = {
   LOILO: {
     LOILO_METHOD_BUTTON: 'button, a',
     SCHOOL_ID_INPUT:
-      'input[name*="school" i], input[id*="school" i], input[placeholder*="学校" i]',
+      'input[name="school_code"], input[name*="school" i], input[id*="school" i], input[placeholder*="学校" i]',
     USER_ID_INPUT:
-      'input[name*="user" i], input[name*="login" i], input[autocomplete="username"], input[placeholder*="ユーザー" i], input[type="text"], input[type="email"]',
+      'input[name="user"], input[name*="user" i], input[name*="login" i], input[autocomplete="username"], input[placeholder*="ユーザー" i]',
+    USER_ID_FALLBACK_INPUT:
+      'input[type="text"]:not([name*="school" i]):not([id*="school" i]):not([placeholder*="学校" i]), input[type="email"]',
     PASSWORD_INPUT: 'input[type="password"]',
     LOGIN_BUTTON_LABELS: ['ログイン', 'サインイン', 'Sign in'],
     COURSE_ITEM: '.courseListItem',
@@ -262,36 +264,53 @@ function isLoiLoAppUrl(url) {
   return /^https:\/\/loilonote\.app\//i.test(url || '') && !isLoiLoLoginUrl(url);
 }
 
+function isTransientNavigationError(err) {
+  const msg = String(err && err.message ? err.message : err);
+  return /Execution context was destroyed|Cannot find context with specified id|Frame was detached/i.test(
+    msg
+  );
+}
+
 async function inspectAuthPage(page) {
-  return page.evaluate(() => {
-    const isVisible = (el) => {
-      if (!el) return false;
-      const style = window.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-        return false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await page.evaluate(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+            return false;
+          }
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+        const inputs = Array.from(document.querySelectorAll('input'))
+          .filter(isVisible)
+          .map((el) => ({
+            type: el.type || '',
+            name: el.name || '',
+            id: el.id || '',
+            autocomplete: el.autocomplete || '',
+            placeholder: el.placeholder || '',
+          }));
+        const hasCaptcha = Boolean(
+          document.querySelector(
+            'iframe[src*="recaptcha"], iframe[src*="turnstile"], iframe[src*="hcaptcha"], .g-recaptcha'
+          )
+        );
+        const bodyText =
+          document.body && document.body.innerText ? document.body.innerText.slice(0, 800) : '';
+        const has2fa =
+          /認証コード|ワンタイムパスワード|2段階認証|二段階認証|verification code/i.test(bodyText);
+        return { url: location.href, title: document.title, inputs, hasCaptcha, has2fa };
+      });
+    } catch (err) {
+      if (!isTransientNavigationError(err) || attempt === 2) {
+        throw err;
       }
-      const rect = el.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
-    };
-    const inputs = Array.from(document.querySelectorAll('input'))
-      .filter(isVisible)
-      .map((el) => ({
-        type: el.type || '',
-        name: el.name || '',
-        id: el.id || '',
-        autocomplete: el.autocomplete || '',
-        placeholder: el.placeholder || '',
-      }));
-    const hasCaptcha = Boolean(
-      document.querySelector(
-        'iframe[src*="recaptcha"], iframe[src*="turnstile"], iframe[src*="hcaptcha"], .g-recaptcha'
-      )
-    );
-    const bodyText = document.body && document.body.innerText ? document.body.innerText.slice(0, 800) : '';
-    const has2fa =
-      /認証コード|ワンタイムパスワード|2段階認証|二段階認証|verification code/i.test(bodyText);
-    return { url: location.href, title: document.title, inputs, hasCaptcha, has2fa };
-  });
+      await sleep(300);
+    }
+  }
 }
 
 async function fillFirstVisible(page, selector, value) {
@@ -343,8 +362,14 @@ async function clickSubmitByLabels(page, preferredLabels) {
 async function waitForPageCondition(fn, timeoutMs = 15000, intervalMs = 450) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const val = await fn();
-    if (val) return val;
+    try {
+      const val = await fn();
+      if (val) return val;
+    } catch (err) {
+      if (!isTransientNavigationError(err)) {
+        throw err;
+      }
+    }
     await sleep(intervalMs);
   }
   return null;
@@ -638,8 +663,12 @@ async function loginLoiloIfNeeded(page, context, creds, options = {}) {
           if (target) target.click();
         }, SELECTORS.LOILO.LOILO_METHOD_BUTTON)
         .catch(() => {});
-      await sleep(1200);
-      state = await inspectAuthPage(page);
+      const formState = await waitForPageCondition(async () => {
+        const s = await inspectAuthPage(page);
+        if (s.hasCaptcha || s.has2fa || s.inputs.some((i) => i.type === 'password')) return s;
+        return null;
+      }, 10000, 350);
+      state = formState || (await inspectAuthPage(page));
     }
 
     if (state.hasCaptcha || state.has2fa) {
@@ -649,9 +678,11 @@ async function loginLoiloIfNeeded(page, context, creds, options = {}) {
     if (creds.loiloSchoolId) {
       await fillFirstVisible(page, SELECTORS.LOILO.SCHOOL_ID_INPUT, creds.loiloSchoolId);
     }
-    await fillFirstVisible(page, SELECTORS.LOILO.USER_ID_INPUT, creds.loiloId);
+    const okUser =
+      (await fillFirstVisible(page, SELECTORS.LOILO.USER_ID_INPUT, creds.loiloId)) ||
+      (await fillFirstVisible(page, SELECTORS.LOILO.USER_ID_FALLBACK_INPUT, creds.loiloId));
     const okPass = await fillFirstVisible(page, SELECTORS.LOILO.PASSWORD_INPUT, creds.loiloPass);
-    if (okPass) {
+    if (okUser && okPass) {
       await sleep(300);
       await clickSubmitByLabels(page, SELECTORS.LOILO.LOGIN_BUTTON_LABELS);
       const done = await waitForPageCondition(async () => {
@@ -1468,6 +1499,7 @@ module.exports = {
   parseLoiLoActiveBoxes,
   isRecentTimelineEntry,
   formatSchoolRawText,
+  waitForPageCondition,
   navigateSettled,
   buildProxyConfig,
   buildLaunchOptions,

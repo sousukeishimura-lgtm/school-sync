@@ -6,11 +6,13 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const {
+  SELECTORS,
   cleanClassiText,
   extractLoiLoMainArea,
   parseLoiLoActiveBoxes,
   isRecentTimelineEntry,
   formatSchoolRawText,
+  waitForPageCondition,
   navigateSettled,
   buildProxyConfig,
   buildLaunchOptions,
@@ -475,4 +477,31 @@ test('navigateSettled retries once on transient goto timeout', async () => {
 
   await navigateSettled(fakePage, 'https://loilonote.app/_/', 0, 0);
   assert.equal(gotoAttempts, 2);
+});
+
+test('SELECTORS.LOILO.USER_ID_INPUT does not match bare input[type="text"] (avoids overwriting school_code)', () => {
+  const parts = SELECTORS.LOILO.USER_ID_INPUT.split(',').map((s) => s.trim());
+  assert.equal(parts.includes('input[type="text"]'), false);
+  assert.equal(parts.includes('input[name="user"]'), true);
+  assert.match(SELECTORS.LOILO.SCHOOL_ID_INPUT, /input\[name="school_code"\]/);
+  assert.match(SELECTORS.LOILO.USER_ID_FALLBACK_INPUT, /:not\(\[name\*="school"/);
+});
+
+test('waitForPageCondition retries across transient navigation context destruction', async () => {
+  let calls = 0;
+  const result = await waitForPageCondition(
+    async () => {
+      calls += 1;
+      if (calls <= 2) {
+        throw new Error(
+          'page.evaluate: Execution context was destroyed, most likely because of a navigation'
+        );
+      }
+      return { ready: true };
+    },
+    3000,
+    10
+  );
+  assert.deepEqual(result, { ready: true });
+  assert.equal(calls, 3);
 });
