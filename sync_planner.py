@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import unicodedata
 import urllib.parse
 from pathlib import Path
@@ -53,6 +54,67 @@ VOLATILE_QUERY_KEYS = {
 }
 
 JST = dt.timezone(dt.timedelta(hours=9))
+HATCH_GWS_CLI = "/opt/hatch/bin/hatch_gws_cli"
+
+
+def _resolve_calendar_backend(env: Optional[Dict[str, str]] = None) -> str:
+    src = os.environ if env is None else env
+    explicit = str(src.get("CALENDAR_CLI_BACKEND") or "").strip().lower()
+    if explicit in ("gcalendar", "hatch_gws_cli"):
+        return explicit
+    if shutil.which("gcalendar"):
+        return "gcalendar"
+    if os.path.exists(HATCH_GWS_CLI) or shutil.which("hatch_gws_cli"):
+        return "hatch_gws_cli"
+    return "gcalendar"
+
+
+def _hatch_gws_cli_bin() -> str:
+    return HATCH_GWS_CLI if os.path.exists(HATCH_GWS_CLI) else (shutil.which("hatch_gws_cli") or HATCH_GWS_CLI)
+
+
+def _build_existing_events_cmd(cal_id: str, time_min: str, time_max: str, backend: str) -> str:
+    if backend == "hatch_gws_cli":
+        params = {
+            "calendarId": cal_id,
+            "timeMin": time_min,
+            "timeMax": time_max,
+            "singleEvents": True,
+            "orderBy": "startTime",
+            "maxResults": 2500,
+        }
+        argv = [
+            _hatch_gws_cli_bin(),
+            "calendar",
+            "events",
+            "list",
+            "--params",
+            json.dumps(params, ensure_ascii=False, separators=(",", ":")),
+        ]
+        return f"{shlex.join(argv)} > data/existing_events.json"
+    argv = [
+        "gcalendar",
+        "readonly",
+        "events",
+        "--cal",
+        cal_id,
+        "--start",
+        time_min,
+        "--end",
+        time_max,
+        "--max",
+        "2500",
+        "--json",
+    ]
+    return f"{shlex.join(argv)} > data/existing_events.json"
+
+
+def _extract_existing_events(parsed: Any) -> List[Dict[str, Any]]:
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+        return parsed["items"]
+    raise ValueError("existing_events.json must contain a JSON array or an object with 'items' array")
 
 
 def _resolve_calendar_id(config: Dict[str, Any]) -> str:
@@ -150,15 +212,22 @@ def compute_sync_window(config: Dict[str, Any], now_jst: Optional[dt.datetime] =
     rollover_hour = int(ms_cfg.get("evening_rollover_hour", 18))
     summary_date = today + dt.timedelta(days=1) if now.hour >= rollover_hour else today
 
+    cal_id = _resolve_calendar_id(config)
+    time_min = f"{start_date.isoformat()}T00:00:00+09:00"
+    time_max = f"{(end_date + dt.timedelta(days=1)).isoformat()}T23:59:59+09:00"
+    backend = _resolve_calendar_backend()
+
     return {
-        "calendar_id": _resolve_calendar_id(config),
+        "calendar_id": cal_id,
+        "calendar_cli_backend": backend,
+        "existing_events_cmd": _build_existing_events_cmd(cal_id, time_min, time_max, backend),
         "now_jst": now.isoformat(),
         "run_date": today.isoformat(),
         "summary_date": summary_date.isoformat(),
         "window_start_date": start_date.isoformat(),
         "window_end_date": end_date.isoformat(),
-        "time_min": f"{start_date.isoformat()}T00:00:00+09:00",
-        "time_max": f"{(end_date + dt.timedelta(days=1)).isoformat()}T23:59:59+09:00",
+        "time_min": time_min,
+        "time_max": time_max,
     }
 
 
@@ -750,7 +819,27 @@ def build_desired_events(
     return desired
 
 
-def _build_create_argv(cal_id: str, ev: Dict[str, Any]) -> List[str]:
+def _build_create_argv(cal_id: str, ev: Dict[str, Any], backend: str = "gcalendar") -> List[str]:
+    if backend == "hatch_gws_cli":
+        body: Dict[str, Any] = {
+            "summary": ev["summary"],
+            "description": ev["description"],
+            "start": {"date": ev["start"]} if ev["all_day"] else {"dateTime": ev["start"]},
+            "end": {"date": ev["end"]} if ev["all_day"] else {"dateTime": ev["end"]},
+        }
+        if ev.get("color_id"):
+            body["colorId"] = str(ev["color_id"])
+        params = {"calendarId": cal_id, "sendUpdates": "none"}
+        return [
+            _hatch_gws_cli_bin(),
+            "calendar",
+            "events",
+            "insert",
+            "--params",
+            json.dumps(params, ensure_ascii=False, separators=(",", ":")),
+            "--json",
+            json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+        ]
     argv = [
         "gcalendar",
         "mutate",
@@ -775,7 +864,34 @@ def _build_create_argv(cal_id: str, ev: Dict[str, Any]) -> List[str]:
     return argv
 
 
-def _build_update_argv(cal_id: str, event_id: str, ev: Dict[str, Any], include_time: bool) -> List[str]:
+def _build_update_argv(
+    cal_id: str,
+    event_id: str,
+    ev: Dict[str, Any],
+    include_time: bool,
+    backend: str = "gcalendar",
+) -> List[str]:
+    if backend == "hatch_gws_cli":
+        body: Dict[str, Any] = {
+            "summary": ev["summary"],
+            "description": ev["description"],
+        }
+        if include_time:
+            body["start"] = {"date": ev["start"]} if ev["all_day"] else {"dateTime": ev["start"]}
+            body["end"] = {"date": ev["end"]} if ev["all_day"] else {"dateTime": ev["end"]}
+        if ev.get("color_id"):
+            body["colorId"] = str(ev["color_id"])
+        params = {"calendarId": cal_id, "eventId": event_id, "sendUpdates": "none"}
+        return [
+            _hatch_gws_cli_bin(),
+            "calendar",
+            "events",
+            "patch",
+            "--params",
+            json.dumps(params, ensure_ascii=False, separators=(",", ":")),
+            "--json",
+            json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+        ]
     argv = [
         "gcalendar",
         "mutate",
@@ -797,7 +913,17 @@ def _build_update_argv(cal_id: str, event_id: str, ev: Dict[str, Any], include_t
     return argv
 
 
-def _build_delete_argv(cal_id: str, event_id: str) -> List[str]:
+def _build_delete_argv(cal_id: str, event_id: str, backend: str = "gcalendar") -> List[str]:
+    if backend == "hatch_gws_cli":
+        params = {"calendarId": cal_id, "eventId": event_id, "sendUpdates": "none"}
+        return [
+            _hatch_gws_cli_bin(),
+            "calendar",
+            "events",
+            "delete",
+            "--params",
+            json.dumps(params, ensure_ascii=False, separators=(",", ":")),
+        ]
     return ["gcalendar", "mutate", "delete", event_id, "--cal", cal_id, "--send-updates", "none"]
 
 
@@ -805,8 +931,11 @@ def compute_sync_plan(
     collected: Dict[str, Any],
     existing_events: List[Dict[str, Any]],
     config: Dict[str, Any],
+    *,
+    backend: Optional[str] = None,
 ) -> Dict[str, Any]:
     cal_id = _resolve_calendar_id(config)
+    cli_backend = backend or _resolve_calendar_backend()
     existing_map = _index_existing_events(existing_events)
     desired = build_desired_events(collected, config, existing_map=existing_map)
 
@@ -823,7 +952,7 @@ def compute_sync_plan(
                     "action": "create",
                     "sync_id": sid,
                     "summary": ev["summary"],
-                    "commands": [_build_create_argv(cal_id, ev)],
+                    "commands": [_build_create_argv(cal_id, ev, backend=cli_backend)],
                 }
             )
             continue
@@ -857,7 +986,9 @@ def compute_sync_plan(
                         "sync_id": sid,
                         "event_id": cur["event_id"],
                         "summary": ev["summary"],
-                        "commands": [_build_update_argv(cal_id, cur["event_id"], ev, include_time=False)],
+                        "commands": [
+                            _build_update_argv(cal_id, cur["event_id"], ev, include_time=False, backend=cli_backend)
+                        ],
                     }
                 )
             else:
@@ -869,8 +1000,8 @@ def compute_sync_plan(
                         "old_event_id": cur["event_id"],
                         "summary": ev["summary"],
                         "commands": [
-                            _build_create_argv(cal_id, ev),
-                            _build_delete_argv(cal_id, cur["event_id"]),
+                            _build_create_argv(cal_id, ev, backend=cli_backend),
+                            _build_delete_argv(cal_id, cur["event_id"], backend=cli_backend),
                         ],
                     }
                 )
@@ -882,7 +1013,9 @@ def compute_sync_plan(
                     "sync_id": sid,
                     "event_id": cur["event_id"],
                     "summary": ev["summary"],
-                    "commands": [_build_update_argv(cal_id, cur["event_id"], ev, include_time=True)],
+                    "commands": [
+                        _build_update_argv(cal_id, cur["event_id"], ev, include_time=True, backend=cli_backend)
+                    ],
                 }
             )
         else:
@@ -894,8 +1027,8 @@ def compute_sync_plan(
                     "old_event_id": cur["event_id"],
                     "summary": ev["summary"],
                     "commands": [
-                        _build_create_argv(cal_id, ev),
-                        _build_delete_argv(cal_id, cur["event_id"]),
+                        _build_create_argv(cal_id, ev, backend=cli_backend),
+                        _build_delete_argv(cal_id, cur["event_id"], backend=cli_backend),
                     ],
                 }
             )
@@ -908,12 +1041,13 @@ def compute_sync_plan(
                     "sync_id": sid,
                     "event_id": dup["event_id"],
                     "summary": dup.get("summary") or ev["summary"],
-                    "commands": [_build_delete_argv(cal_id, dup["event_id"])],
+                    "commands": [_build_delete_argv(cal_id, dup["event_id"], backend=cli_backend)],
                 }
             )
 
     return {
         "calendar_id": cal_id,
+        "calendar_cli_backend": cli_backend,
         "run_date": collected.get("run_date"),
         "counts": counts,
         "actions": actions,
@@ -1006,8 +1140,12 @@ def summarize_run(data_dir: Path) -> str:
         except Exception:
             pass
 
-    if re.search(r"gcalendar/google needs authentication|needs authentication.*gcalendar|gcalendar.*401", response_blob, re.IGNORECASE):
-        return "要再認証: Google Calendar (agy で /plugin を開いて gcalendar に再サインインしてください)"
+    if re.search(
+        r"gcalendar/google needs authentication|needs authentication.*gcalendar|gcalendar.*401|hatch_gws_cli.*(not_connected|401|insufficientPermissions)",
+        response_blob,
+        re.IGNORECASE,
+    ):
+        return "要再認証: Google Calendar (Google Calendar コネクタまたは gcalendar に再サインインしてください)"
 
     auth_warn: List[str] = []
     if col_path.exists():
@@ -1135,9 +1273,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     collected = json.loads(args.collected.read_text(encoding="utf-8"))
     existing_raw = args.existing.read_text(encoding="utf-8").strip()
-    existing_events = json.loads(existing_raw) if existing_raw else []
-    if not isinstance(existing_events, list):
-        raise ValueError("existing_events.json must contain a JSON array")
+    existing_events = _extract_existing_events(json.loads(existing_raw)) if existing_raw else []
 
     plan = compute_sync_plan(collected, existing_events, config)
     args.out_plan.parent.mkdir(parents=True, exist_ok=True)
