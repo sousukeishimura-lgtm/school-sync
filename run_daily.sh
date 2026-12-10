@@ -18,6 +18,9 @@ if [ -d "$HOME/.nvm/versions/node" ]; then
   fi
 fi
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+if [ -d /opt/hatch/bin ]; then
+  export PATH="$PATH:/opt/hatch/bin"
+fi
 export TZ="Asia/Tokyo"
 
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -147,7 +150,7 @@ if [ "$SKIPPED_UNCHANGED" -eq 0 ]; then
     agy "${AGY_CMD_ARGS[@]}"
   fi
 
-  if grep -qiE 'needs authentication|no credentials found: run gcalendar auth login' "$LATEST_LOG"; then
+  if grep -qiE 'needs authentication|no credentials found: run gcalendar auth login|"status":[[:space:]]*"not_connected"|insufficientPermissions' "$LATEST_LOG"; then
     echo "ERROR: Google Calendar auth required"
     exit 1
   fi
@@ -157,7 +160,7 @@ if [ "$SKIPPED_UNCHANGED" -eq 0 ]; then
     exit 1
   fi
 
-  if grep -qiE 'violates the current security policy|gcalendar.*(failed|error|denied)' "$LATEST_LOG"; then
+  if grep -qiE 'violates the current security policy|(gcalendar|hatch_gws_cli).*(failed|error|denied)' "$LATEST_LOG"; then
     echo "ERROR: Google Calendar mutation error detected in log"
     exit 1
   fi

@@ -409,9 +409,89 @@ class TestSyncPlanner(unittest.TestCase):
         for act in plan["actions"]:
             for cmd in act["commands"]:
                 self.assertNotIn("delete", cmd)
-        desc = plan["actions"][0]["commands"][0][plan["actions"][0]["commands"][0].index("--description") + 1]
+        first_cmd = plan["actions"][0]["commands"][0]
+        if "--description" in first_cmd:
+            desc = first_cmd[first_cmd.index("--description") + 1]
+        else:
+            desc = json.loads(first_cmd[first_cmd.index("--json") + 1])["description"]
         self.assertIn("CLASSI_ID / CLASSI_PASS", desc)
         self.assertNotIn("--login-loilo", desc)
+
+    def test_hatch_gws_cli_backend_and_items_wrapper(self):
+        existing_wrapped = {
+            "items": [
+                {
+                    "id": "evt_existing_1",
+                    "summary": "[課題] 数学: 旧タイトル",
+                    "description": "[school-sync-id: loilo:assignment:10-sub-20]\n[school-sync-hash: oldhash]",
+                    "start": {"dateTime": "2026-12-10T21:00:00+09:00"},
+                    "end": {"dateTime": "2026-12-10T22:00:00+09:00"},
+                }
+            ]
+        }
+        extracted = sync_planner._extract_existing_events(existing_wrapped)
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0]["id"], "evt_existing_1")
+
+        collected = {
+            "collected_at": "2026-12-09T21:30:00+09:00",
+            "run_date": "2026-12-09",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo",
+                    "external_id": "10-sub-20",
+                    "subject": "数学",
+                    "title": "新タイトル",
+                    "due_date": "2026-12-10",
+                    "due_time": "22:00",
+                    "submitted": False,
+                    "url": "https://loilonote.app/_/10/submissions/20",
+                    "details": "",
+                }
+            ],
+            "events": [
+                {
+                    "source": "classi",
+                    "external_id": "evt-new",
+                    "category": "行事",
+                    "title": "球技大会",
+                    "date": "2026-12-12",
+                    "end_date": None,
+                    "start_time": None,
+                    "end_time": None,
+                    "url": "",
+                    "details": "",
+                }
+            ],
+            "notices": [],
+        }
+
+        plan_gws = sync_planner.compute_sync_plan(
+            collected, extracted, SAMPLE_CONFIG, backend="hatch_gws_cli"
+        )
+        self.assertEqual(plan_gws["calendar_cli_backend"], "hatch_gws_cli")
+        update_act = next(a for a in plan_gws["actions"] if a["action"] == "update")
+        update_cmd = update_act["commands"][0]
+        self.assertEqual(update_cmd[1:4], ["calendar", "events", "patch"])
+        self.assertEqual(json.loads(update_cmd[update_cmd.index("--params") + 1])["eventId"], "evt_existing_1")
+
+        create_act = next(a for a in plan_gws["actions"] if a["action"] == "create" and "球技大会" in a["summary"])
+        create_cmd = create_act["commands"][0]
+        self.assertEqual(create_cmd[1:4], ["calendar", "events", "insert"])
+        create_body = json.loads(create_cmd[create_cmd.index("--json") + 1])
+        self.assertEqual(create_body["start"], {"date": "2026-12-12"})
+        self.assertEqual(create_body["end"], {"date": "2026-12-13"})
+
+        plan_gcal = sync_planner.compute_sync_plan(
+            collected, extracted, SAMPLE_CONFIG, backend="gcalendar"
+        )
+        self.assertEqual(plan_gcal["actions"][0]["commands"][0][0], "gcalendar")
+
+        cmd_gws = sync_planner._build_existing_events_cmd("primary", "2026-12-01T00:00:00+09:00", "2026-12-31T23:59:59+09:00", "hatch_gws_cli")
+        self.assertIn("calendar events list --params", cmd_gws)
+        cmd_gcal = sync_planner._build_existing_events_cmd("primary", "2026-12-01T00:00:00+09:00", "2026-12-31T23:59:59+09:00", "gcalendar")
+        self.assertIn("gcalendar readonly events --cal primary", cmd_gcal)
 
 
 if __name__ == "__main__":

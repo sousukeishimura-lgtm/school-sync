@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -9,8 +11,12 @@ const {
   parseLoiLoActiveBoxes,
   isRecentTimelineEntry,
   formatSchoolRawText,
+  navigateSettled,
   buildProxyConfig,
   buildLaunchOptions,
+  sanitizeBrowserEnv,
+  shouldIgnoreHttpsErrors,
+  startLocalProxyRelay,
 } = require('../fetch_school.js');
 
 test('cleanClassiText strips footer and copyright boilerplate', () => {
@@ -180,4 +186,293 @@ test('buildProxyConfig handles scheme-less proxy host and falls back safely on i
       bypass: 'localhost,.internal',
     }
   );
+});
+
+test('buildProxyConfig supports ALL_PROXY fallback and single-sided credentials', () => {
+  assert.deepEqual(buildProxyConfig({ ALL_PROXY: 'http://:onlypass@proxy.local:8080' }), {
+    server: 'http://proxy.local:8080',
+    username: '',
+    password: 'onlypass',
+  });
+  assert.deepEqual(buildProxyConfig({ all_proxy: 'http://onlyuser@proxy.local:8080' }), {
+    server: 'http://proxy.local:8080',
+    username: 'onlyuser',
+    password: '',
+  });
+  assert.deepEqual(
+    buildProxyConfig({
+      HTTP_PROXY: 'http://preferred.local:3128',
+      ALL_PROXY: 'http://fallback.local:8080',
+    }),
+    {
+      server: 'http://preferred.local:3128',
+    }
+  );
+});
+
+test('sanitizeBrowserEnv removes proxy variables while keeping unrelated env vars', () => {
+  const sanitized = sanitizeBrowserEnv({
+    HTTPS_PROXY: 'http://u:p@proxy.local:8080',
+    https_proxy: 'http://u:p@proxy.local:8080',
+    HTTP_PROXY: 'http://proxy.local:8080',
+    http_proxy: 'http://proxy.local:8080',
+    ALL_PROXY: 'socks5://proxy.local:1080',
+    all_proxy: 'socks5://proxy.local:1080',
+    NO_PROXY: 'localhost',
+    no_proxy: '.internal',
+    PATH: '/usr/bin',
+    TZ: 'Asia/Tokyo',
+  });
+  for (const key of [
+    'HTTPS_PROXY',
+    'https_proxy',
+    'HTTP_PROXY',
+    'http_proxy',
+    'ALL_PROXY',
+    'all_proxy',
+    'NO_PROXY',
+    'no_proxy',
+  ]) {
+    assert.equal(key in sanitized, false);
+  }
+  assert.equal(sanitized.PATH, '/usr/bin');
+  assert.equal(sanitized.TZ, 'Asia/Tokyo');
+});
+
+test('startLocalProxyRelay sends preemptive Proxy-Authorization on CONNECT and tunnels data', async () => {
+  let receivedAuth = '';
+  let receivedTarget = '';
+  const mockUpstream = http.createServer();
+  mockUpstream.on('connect', (req, clientSocket) => {
+    receivedTarget = req.url;
+    receivedAuth = req.headers['proxy-authorization'] || '';
+    clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    clientSocket.once('data', (d) => {
+      clientSocket.end(`echo:${d.toString()}`);
+    });
+  });
+  await new Promise((r) => mockUpstream.listen(0, '127.0.0.1', r));
+  const upstreamPort = mockUpstream.address().port;
+
+  const relay = await startLocalProxyRelay({
+    server: `http://127.0.0.1:${upstreamPort}`,
+    username: 'alice',
+    password: 'secret',
+  });
+
+  try {
+    const relayUrl = new URL(relay.serverUrl);
+    const reply = await new Promise((resolve, reject) => {
+      const sock = net.connect({ host: relayUrl.hostname, port: Number(relayUrl.port) }, () => {
+        sock.write(
+          'CONNECT platform.classi.jp:443 HTTP/1.1\r\nHost: platform.classi.jp:443\r\n\r\n'
+        );
+      });
+      let raw = '';
+      sock.on('data', (chunk) => {
+        raw += chunk.toString();
+        if (raw.includes('\r\n\r\n') && !raw.includes('echo:')) {
+          sock.write('ping');
+        }
+      });
+      sock.on('end', () => resolve(raw));
+      sock.on('error', reject);
+    });
+
+    const expected = `Basic ${Buffer.from('alice:secret').toString('base64')}`;
+    assert.equal(receivedTarget, 'platform.classi.jp:443');
+    assert.equal(receivedAuth, expected);
+    assert.match(reply, /HTTP\/1\.1 200 Connection Established/);
+    assert.match(reply, /echo:ping/);
+  } finally {
+    await relay.close();
+    await new Promise((r) => mockUpstream.close(r));
+  }
+});
+
+test('startLocalProxyRelay logs upstream 403/407/502 status codes without leaking credentials', async () => {
+  const secretUser = 'super_secret_user';
+  const secretPass = 'super_secret_pass_98765';
+  const expectedToken = Buffer.from(`${secretUser}:${secretPass}`).toString('base64');
+
+  for (const { code, text, authHeader } of [
+    { code: 403, text: 'Forbidden', authHeader: '' },
+    { code: 407, text: 'Proxy Authentication Required', authHeader: 'Basic realm="corp"' },
+    { code: 502, text: 'Bad Gateway', authHeader: '' },
+  ]) {
+    const mockUpstream = http.createServer();
+    mockUpstream.on('connect', (_req, clientSocket) => {
+      const headers = [`HTTP/1.1 ${code} ${text}`];
+      if (authHeader) headers.push(`Proxy-Authenticate: ${authHeader}`);
+      clientSocket.end(`${headers.join('\r\n')}\r\n\r\n`);
+    });
+    await new Promise((r) => mockUpstream.listen(0, '127.0.0.1', r));
+    const upstreamPort = mockUpstream.address().port;
+
+    const relay = await startLocalProxyRelay({
+      server: `http://127.0.0.1:${upstreamPort}`,
+      username: secretUser,
+      password: secretPass,
+    });
+
+    const logged = [];
+    const origError = console.error;
+    console.error = (...args) => logged.push(args.join(' '));
+
+    try {
+      const relayUrl = new URL(relay.serverUrl);
+      const reply = await new Promise((resolve, reject) => {
+        const sock = net.connect({ host: relayUrl.hostname, port: Number(relayUrl.port) }, () => {
+          sock.write(
+            'CONNECT platform.classi.jp:443 HTTP/1.1\r\nHost: platform.classi.jp:443\r\n\r\n'
+          );
+        });
+        let raw = '';
+        sock.on('data', (chunk) => {
+          raw += chunk.toString();
+        });
+        sock.on('end', () => resolve(raw));
+        sock.on('error', reject);
+      });
+
+      assert.match(reply, new RegExp(`HTTP/1\\.1 ${code}`));
+      const combinedLog = logged.join('\n');
+      assert.match(combinedLog, new RegExp(`HTTP ${code}`));
+      assert.equal(combinedLog.includes(secretUser), false);
+      assert.equal(combinedLog.includes(secretPass), false);
+      assert.equal(combinedLog.includes(expectedToken), false);
+      if (code === 407) {
+        assert.match(combinedLog, /auth-scheme=Basic/);
+      }
+    } finally {
+      console.error = origError;
+      await relay.close();
+      await new Promise((r) => mockUpstream.close(r));
+    }
+  }
+});
+
+test('startLocalProxyRelay forwards plain HTTP requests with Proxy-Authorization', async () => {
+  let receivedAuth = '';
+  const mockUpstream = http.createServer((req, res) => {
+    receivedAuth = req.headers['proxy-authorization'] || '';
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('ok-via-proxy');
+  });
+  await new Promise((r) => mockUpstream.listen(0, '127.0.0.1', r));
+  const upstreamPort = mockUpstream.address().port;
+
+  const relay = await startLocalProxyRelay({
+    server: `http://127.0.0.1:${upstreamPort}`,
+    username: '',
+    password: 'token-only',
+  });
+
+  try {
+    const relayUrl = new URL(relay.serverUrl);
+    const body = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: relayUrl.hostname,
+          port: Number(relayUrl.port),
+          method: 'GET',
+          path: 'http://example.com/health',
+          headers: { host: 'example.com' },
+        },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => {
+            data += c.toString();
+          });
+          res.on('end', () => resolve(data));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+    assert.equal(body, 'ok-via-proxy');
+    assert.equal(
+      receivedAuth,
+      `Basic ${Buffer.from(':token-only').toString('base64')}`
+    );
+  } finally {
+    await relay.close();
+    await new Promise((r) => mockUpstream.close(r));
+  }
+});
+
+test('shouldIgnoreHttpsErrors enables only for proxy + custom CA or explicit override', () => {
+  assert.equal(shouldIgnoreHttpsErrors({}), false);
+  assert.equal(
+    shouldIgnoreHttpsErrors({ HTTPS_PROXY: 'http://proxy.local:3128' }),
+    false
+  );
+  assert.equal(
+    shouldIgnoreHttpsErrors({ SSL_CERT_FILE: '/etc/ssl/custom-ca.pem' }),
+    false
+  );
+  assert.equal(
+    shouldIgnoreHttpsErrors({
+      HTTPS_PROXY: 'http://proxy.local:3128',
+      NODE_EXTRA_CA_CERTS: '/run/egress-tls/ca-bundle.pem',
+    }),
+    true
+  );
+  assert.equal(
+    shouldIgnoreHttpsErrors({
+      ALL_PROXY: 'http://proxy.local:3128',
+      SSL_CERT_FILE: '/run/egress-tls/ca-bundle.pem',
+    }),
+    true
+  );
+  assert.equal(
+    shouldIgnoreHttpsErrors({
+      HTTPS_PROXY: 'http://proxy.local:3128',
+      SSL_CERT_FILE: '/run/egress-tls/ca-bundle.pem',
+      IGNORE_HTTPS_ERRORS: 'false',
+    }),
+    false
+  );
+  assert.equal(
+    shouldIgnoreHttpsErrors({ IGNORE_HTTPS_ERRORS: 'true' }),
+    true
+  );
+});
+
+test('navigateSettled commits navigation and tolerates slow domcontentloaded/load', async () => {
+  const calls = [];
+  const fakePage = {
+    async goto(url, opts) {
+      calls.push({ fn: 'goto', url, opts });
+    },
+    async waitForLoadState(state, opts) {
+      calls.push({ fn: 'waitForLoadState', state, opts });
+      throw new Error(`Timeout waiting for ${state}`);
+    },
+  };
+
+  await navigateSettled(fakePage, 'https://platform.classi.jp/', 0, 0);
+  assert.equal(calls[0].fn, 'goto');
+  assert.equal(calls[0].opts.waitUntil, 'commit');
+  assert.equal(calls[1].fn, 'waitForLoadState');
+  assert.equal(calls[1].state, 'domcontentloaded');
+  assert.equal(calls[2].fn, 'waitForLoadState');
+  assert.equal(calls[2].state, 'load');
+});
+
+test('navigateSettled retries once on transient goto timeout', async () => {
+  let gotoAttempts = 0;
+  const fakePage = {
+    async goto(_url, _opts) {
+      gotoAttempts += 1;
+      if (gotoAttempts === 1) {
+        throw new Error('page.goto: Timeout 30000ms exceeded.');
+      }
+    },
+    async waitForLoadState() {},
+  };
+
+  await navigateSettled(fakePage, 'https://loilonote.app/_/', 0, 0);
+  assert.equal(gotoAttempts, 2);
 });

@@ -2,7 +2,11 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
 const path = require('node:path');
+const tls = require('node:tls');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { chromium } = require('playwright');
 
@@ -346,10 +350,19 @@ async function waitForPageCondition(fn, timeoutMs = 15000, intervalMs = 450) {
   return null;
 }
 
-async function navigateSettled(page, url, waitMs = 2200) {
-  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+async function navigateSettled(page, url, waitMs = 2200, retryDelayMs = 1000) {
+  try {
+    await page.goto(url, { waitUntil: 'commit', timeout: 30000 });
+  } catch (err) {
+    if (!/Timeout/i.test(String(err && err.message ? err.message : err))) {
+      throw err;
+    }
+    if (retryDelayMs > 0) await sleep(retryDelayMs);
+    await page.goto(url, { waitUntil: 'commit', timeout: 30000 });
+  }
+  await page.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {});
   await sleep(waitMs);
-  await page.waitForLoadState('load', { timeout: 6000 }).catch(() => {});
+  await page.waitForLoadState('load', { timeout: 5000 }).catch(() => {});
   await sleep(500);
 }
 
@@ -375,7 +388,8 @@ async function loginClassiIfNeeded(page, creds) {
 
   let state = await waitForPageCondition(async () => {
     const s = await inspectAuthPage(page);
-    if (isClassiAppUrl(s.url) || isClassiLoginUrl(s.url)) return s;
+    if (isClassiAppUrl(s.url)) return s;
+    if (isClassiLoginUrl(s.url) && (s.inputs.length > 0 || s.hasCaptcha || s.has2fa)) return s;
     return null;
   }, 15000, 500);
   if (!state) state = await inspectAuthPage(page);
@@ -879,6 +893,22 @@ const SUPPORTED_PROXY_PROTOCOLS = new Set([
   'socks5h:',
 ]);
 
+const PROXY_ENV_KEYS = [
+  'HTTPS_PROXY',
+  'https_proxy',
+  'HTTP_PROXY',
+  'http_proxy',
+  'ALL_PROXY',
+  'all_proxy',
+];
+
+const CA_CERT_ENV_KEYS = [
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'REQUESTS_CA_BUNDLE',
+  'CURL_CA_BUNDLE',
+];
+
 function safeDecodeURIComponent(value) {
   if (!value) return '';
   try {
@@ -888,16 +918,11 @@ function safeDecodeURIComponent(value) {
   }
 }
 
-function buildProxyConfig(env = process.env) {
-  const candidates = [
-    env.HTTPS_PROXY,
-    env.https_proxy,
-    env.HTTP_PROXY,
-    env.http_proxy,
-  ];
-
+function parseProxyFromEnv(env = process.env) {
   let parsedProxy = null;
-  for (const rawCandidate of candidates) {
+  let sourceKey = '';
+  for (const key of PROXY_ENV_KEYS) {
+    const rawCandidate = env[key];
     const trimmed = String(rawCandidate || '').trim();
     if (!trimmed) continue;
 
@@ -912,6 +937,7 @@ function buildProxyConfig(env = process.env) {
         continue;
       }
       parsedProxy = parsed;
+      sourceKey = key;
       break;
     } catch {
       console.warn('WARN: プロキシURLの解析に失敗したためスキップします。');
@@ -919,7 +945,7 @@ function buildProxyConfig(env = process.env) {
   }
 
   if (!parsedProxy) {
-    return undefined;
+    return null;
   }
 
   const normalizedProtocol =
@@ -933,10 +959,8 @@ function buildProxyConfig(env = process.env) {
     server: `${normalizedProtocol}//${parsedProxy.host}`,
   };
 
-  if (parsedProxy.username !== '') {
+  if (parsedProxy.username !== '' || parsedProxy.password !== '') {
     proxy.username = safeDecodeURIComponent(parsedProxy.username);
-  }
-  if (parsedProxy.password !== '') {
     proxy.password = safeDecodeURIComponent(parsedProxy.password);
   }
 
@@ -952,7 +976,30 @@ function buildProxyConfig(env = process.env) {
     }
   }
 
-  return proxy;
+  return { proxy, sourceKey, protocol: normalizedProtocol };
+}
+
+function buildProxyConfig(env = process.env) {
+  const resolved = parseProxyFromEnv(env);
+  return resolved ? resolved.proxy : undefined;
+}
+
+function sanitizeBrowserEnv(env = process.env) {
+  const cleaned = { ...env };
+  for (const key of [...PROXY_ENV_KEYS, 'NO_PROXY', 'no_proxy']) {
+    delete cleaned[key];
+  }
+  return cleaned;
+}
+
+function shouldIgnoreHttpsErrors(env = process.env) {
+  const explicit = String(env.IGNORE_HTTPS_ERRORS || '').trim().toLowerCase();
+  if (explicit === 'true' || explicit === '1') return true;
+  if (explicit === 'false' || explicit === '0') return false;
+
+  const hasCustomCa = CA_CERT_ENV_KEYS.some((key) => String(env[key] || '').trim() !== '');
+  if (!hasCustomCa) return false;
+  return Boolean(parseProxyFromEnv(env));
 }
 
 function buildLaunchOptions(env = process.env, headless = HEADLESS) {
@@ -964,28 +1011,286 @@ function buildLaunchOptions(env = process.env, headless = HEADLESS) {
   return options;
 }
 
+function buildBasicProxyAuthHeader(username, password) {
+  const token = Buffer.from(`${username || ''}:${password || ''}`, 'utf8').toString('base64');
+  return `Basic ${token}`;
+}
+
+function extractAuthScheme(headerValue) {
+  if (!headerValue) return 'none';
+  const first = String(headerValue).split(',')[0].trim();
+  const scheme = first.split(/\s+/)[0] || '';
+  return /^[A-Za-z0-9._-]+$/.test(scheme) ? scheme : 'unknown';
+}
+
+function sanitizeStatusMessage(msg) {
+  return String(msg || '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
+function startLocalProxyRelay(upstreamProxy) {
+  const upstreamUrl = new URL(upstreamProxy.server);
+  const upstreamIsTls = upstreamUrl.protocol === 'https:';
+  const upstreamHost = upstreamUrl.hostname;
+  const upstreamPort = Number(upstreamUrl.port) || (upstreamIsTls ? 443 : 80);
+  const hasAuth =
+    upstreamProxy.username !== undefined || upstreamProxy.password !== undefined;
+  const authHeader = hasAuth
+    ? buildBasicProxyAuthHeader(upstreamProxy.username, upstreamProxy.password)
+    : null;
+
+  const activeSockets = new Set();
+  const trackSocket = (sock) => {
+    activeSockets.add(sock);
+    sock.once('close', () => activeSockets.delete(sock));
+    return sock;
+  };
+
+  const connectUpstreamSocket = () =>
+    trackSocket(
+      upstreamIsTls
+        ? tls.connect({ host: upstreamHost, port: upstreamPort, servername: upstreamHost })
+        : net.connect({ host: upstreamHost, port: upstreamPort })
+    );
+
+  const server = http.createServer((clientReq, clientRes) => {
+    const headers = { ...clientReq.headers };
+    if (authHeader) {
+      headers['proxy-authorization'] = authHeader;
+    }
+    const requestFn = upstreamIsTls ? https.request : http.request;
+    const upstreamReq = requestFn(
+      {
+        host: upstreamHost,
+        port: upstreamPort,
+        method: clientReq.method,
+        path: clientReq.url,
+        headers,
+      },
+      (upstreamRes) => {
+        const statusCode = upstreamRes.statusCode || 502;
+        if (statusCode === 403 || statusCode === 407 || statusCode >= 500) {
+          console.error(
+            `WARN: [proxy-relay] HTTP ${clientReq.method} rejected by upstream proxy: status=${statusCode} auth-scheme=${extractAuthScheme(upstreamRes.headers['proxy-authenticate'])}`
+          );
+        }
+        clientRes.writeHead(statusCode, upstreamRes.headers);
+        upstreamRes.pipe(clientRes);
+      }
+    );
+    upstreamReq.on('error', (err) => {
+      console.error(`WARN: [proxy-relay] upstream HTTP error: ${err.code || 'UPSTREAM_ERROR'}`);
+      if (!clientRes.headersSent) {
+        clientRes.writeHead(502);
+      }
+      clientRes.end();
+    });
+    clientReq.pipe(upstreamReq);
+  });
+
+  server.on('connection', (sock) => {
+    trackSocket(sock);
+  });
+
+  server.on('connect', (req, clientSocket, head) => {
+    trackSocket(clientSocket);
+    const target = String(req.url || '');
+    if (!target || /[\r\n]/.test(target)) {
+      clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      return;
+    }
+
+    const upstreamSocket = connectUpstreamSocket();
+    let settled = false;
+    let responseBuf = Buffer.alloc(0);
+
+    const failClient = (statusLine) => {
+      if (settled) return;
+      settled = true;
+      if (!clientSocket.destroyed) {
+        clientSocket.end(`${statusLine}\r\n\r\n`);
+      }
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.destroy();
+      }
+    };
+
+    upstreamSocket.setTimeout(10000, () => {
+      console.error(`WARN: [proxy-relay] CONNECT ${target} timed out`);
+      failClient('HTTP/1.1 504 Gateway Timeout');
+    });
+
+    upstreamSocket.on('error', (err) => {
+      console.error(
+        `WARN: [proxy-relay] CONNECT ${target} socket error: ${err.code || 'UPSTREAM_ERROR'}`
+      );
+      failClient('HTTP/1.1 502 Bad Gateway');
+    });
+
+    upstreamSocket.on('close', () => {
+      if (!settled) {
+        console.error(`WARN: [proxy-relay] CONNECT ${target} closed before tunnel established`);
+        failClient('HTTP/1.1 502 Bad Gateway');
+      } else if (!clientSocket.destroyed) {
+        clientSocket.end();
+      }
+    });
+
+    clientSocket.on('error', () => {
+      settled = true;
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.destroy();
+      }
+    });
+
+    clientSocket.on('close', () => {
+      settled = true;
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.destroy();
+      }
+    });
+
+    const connectEvent = upstreamIsTls ? 'secureConnect' : 'connect';
+    upstreamSocket.once(connectEvent, () => {
+      const lines = [
+        `CONNECT ${target} HTTP/1.1`,
+        `Host: ${target}`,
+        'Proxy-Connection: Keep-Alive',
+      ];
+      if (authHeader) {
+        lines.push(`Proxy-Authorization: ${authHeader}`);
+      }
+      upstreamSocket.write(`${lines.join('\r\n')}\r\n\r\n`);
+    });
+
+    const onData = (chunk) => {
+      responseBuf = Buffer.concat([responseBuf, chunk]);
+      const headerEnd = responseBuf.indexOf('\r\n\r\n');
+      if (headerEnd === -1) {
+        if (responseBuf.length > 16384) {
+          console.error(`WARN: [proxy-relay] CONNECT ${target} upstream response header too large`);
+          failClient('HTTP/1.1 502 Bad Gateway');
+        }
+        return;
+      }
+      upstreamSocket.removeListener('data', onData);
+      const headerText = responseBuf.subarray(0, headerEnd).toString('latin1');
+      const remainder = responseBuf.subarray(headerEnd + 4);
+      const [statusLine, ...headerLines] = headerText.split('\r\n');
+      const statusMatch = statusLine.match(/^HTTP\/\d\.\d\s+(\d{3})\s*(.*)$/i);
+      const statusCode = statusMatch ? Number(statusMatch[1]) : 502;
+      const statusMsg = statusMatch ? sanitizeStatusMessage(statusMatch[2]) : 'Bad Gateway';
+
+      if (statusCode === 200) {
+        settled = true;
+        upstreamSocket.setTimeout(0);
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head && head.length > 0) upstreamSocket.write(head);
+        if (remainder.length > 0) clientSocket.write(remainder);
+        upstreamSocket.pipe(clientSocket);
+        clientSocket.pipe(upstreamSocket);
+      } else {
+        const authLine = headerLines.find((l) => /^proxy-authenticate:/i.test(l)) || '';
+        const authScheme = extractAuthScheme(authLine.replace(/^proxy-authenticate:\s*/i, ''));
+        console.error(
+          `WARN: [proxy-relay] CONNECT ${target} rejected by upstream proxy: HTTP ${statusCode}${statusMsg ? ` ${statusMsg}` : ''} (auth-scheme=${authScheme})`
+        );
+        failClient(`HTTP/1.1 ${statusCode}${statusMsg ? ` ${statusMsg}` : ''}`);
+      }
+    };
+    upstreamSocket.on('data', onData);
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({
+        serverUrl: `http://127.0.0.1:${addr.port}`,
+        close: () =>
+          new Promise((done) => {
+            for (const sock of activeSockets) {
+              sock.destroy();
+            }
+            activeSockets.clear();
+            if (typeof server.closeAllConnections === 'function') {
+              server.closeAllConnections();
+            }
+            server.close(() => done());
+          }),
+      });
+    });
+  });
+}
+
 async function launchBrowser() {
-  const baseOptions = buildLaunchOptions(process.env, HEADLESS);
+  const resolved = parseProxyFromEnv(process.env);
+  const baseOptions = { headless: HEADLESS };
+  let relay = null;
+
+  if (resolved) {
+    const { proxy, sourceKey, protocol } = resolved;
+    const hasAuth = proxy.username !== undefined || proxy.password !== undefined;
+    const isHttpProxy = protocol === 'http:' || protocol === 'https:';
+    const useRelay = isHttpProxy && hasAuth && process.env.PROXY_RELAY !== 'false';
+
+    if (!isHttpProxy && hasAuth) {
+      console.warn(
+        `WARN: ${sourceKey} は認証付き ${protocol} プロキシですが、Chromium は SOCKS 認証に非対応です（HTTP/HTTPS プロキシの利用を推奨）。`
+      );
+    }
+
+    if (useRelay) {
+      relay = await startLocalProxyRelay(proxy);
+      baseOptions.proxy = {
+        server: relay.serverUrl,
+        ...(proxy.bypass ? { bypass: proxy.bypass } : {}),
+      };
+    } else {
+      baseOptions.proxy = proxy;
+    }
+
+    baseOptions.env = sanitizeBrowserEnv(process.env);
+    console.error(
+      `INFO: proxy enabled (source=${sourceKey}, protocol=${protocol}, host=${new URL(proxy.server).host}, auth=${hasAuth ? 'yes' : 'no'}, relay=${useRelay ? 'yes' : 'no'}, bypass=${proxy.bypass ? 'yes' : 'no'})`
+    );
+  }
+
+  const launchWith = async (opts) => {
+    try {
+      return await chromium.launch(opts);
+    } catch (err) {
+      if (relay) await relay.close().catch(() => {});
+      throw err;
+    }
+  };
 
   if (process.env.PLAYWRIGHT_EXECUTABLE_PATH) {
-    return chromium.launch({
+    const browser = await launchWith({
       ...baseOptions,
       executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH,
     });
+    return { browser, relay };
   }
   if (process.env.PLAYWRIGHT_CHANNEL) {
-    return chromium.launch({
+    const browser = await launchWith({
       ...baseOptions,
       channel: process.env.PLAYWRIGHT_CHANNEL,
     });
+    return { browser, relay };
   }
   try {
-    return await chromium.launch(baseOptions);
+    const browser = await chromium.launch(baseOptions);
+    return { browser, relay };
   } catch (err) {
     // macOS 13 等で Playwright 同梱 Chromium が未導入の場合はシステム Chrome へフォールバック
     try {
-      return await chromium.launch({ ...baseOptions, channel: 'chrome' });
+      const browser = await chromium.launch({ ...baseOptions, channel: 'chrome' });
+      return { browser, relay };
     } catch {
+      if (relay) await relay.close().catch(() => {});
       throw err;
     }
   }
@@ -1017,17 +1322,24 @@ async function main() {
     loiloPass: process.env.LOILO_PASS || '',
   };
 
-  const browser = await launchBrowser();
+  const { browser, relay } = await launchBrowser();
   const major = (browser.version() || '133.0.0.0').split('.')[0];
   const uaPlatform =
     process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
   const cleanUA = `Mozilla/5.0 (${uaPlatform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 
+  const ignoreHttpsErrors = shouldIgnoreHttpsErrors(process.env);
   const contextOptions = {
     locale: 'ja-JP',
     timezoneId: 'Asia/Tokyo',
     userAgent: cleanUA,
+    ...(ignoreHttpsErrors ? { ignoreHTTPSErrors: true } : {}),
   };
+  if (ignoreHttpsErrors) {
+    console.error(
+      'INFO: ignoreHTTPSErrors enabled for Chromium context (custom CA proxy environment)'
+    );
+  }
   if (fs.existsSync(STORAGE_STATE_FILE)) {
     contextOptions.storageState = STORAGE_STATE_FILE;
   }
@@ -1035,6 +1347,7 @@ async function main() {
   const context = await browser.newContext(contextOptions);
   const page = await context.newPage();
   page.setDefaultTimeout(30000);
+  let activePage = page;
 
   try {
     if (LOGIN_LOILO_ONLY) {
@@ -1052,7 +1365,34 @@ async function main() {
     if (classi.logged_in) {
       await saveStorageStateSecure(context);
     }
-    const loilo = await fetchLoilo(page, context, creds, { smokeOnly: SMOKE_ONLY });
+
+    // Classi 巡回後の SPA 残留処理・アンロード停滞を防ぐため、ロイロ取得は新規タブで実行する
+    await page.close().catch(() => {});
+    const loiloPage = await context.newPage();
+    loiloPage.setDefaultTimeout(30000);
+    activePage = loiloPage;
+
+    let loilo;
+    try {
+      loilo = await fetchLoilo(loiloPage, context, creds, { smokeOnly: SMOKE_ONLY });
+    } catch (loiloErr) {
+      if (classi.status !== 'ok') {
+        throw loiloErr;
+      }
+      const errMsg = String(loiloErr && loiloErr.message ? loiloErr.message : loiloErr);
+      console.error(`WARN: fetchLoilo failed after Classi succeeded (${errMsg})`);
+      loilo = {
+        status: 'error',
+        detail: `Navigation/fetch error: ${errMsg}`,
+        final_url: loiloPage.url(),
+        title: '',
+        logged_in: false,
+        student_name: '',
+        visited_courses: [],
+        active_submissions: [],
+        recent_timeline: [],
+      };
+    }
 
     if (SMOKE_ONLY) {
       console.log(
@@ -1099,7 +1439,9 @@ async function main() {
     );
   } catch (err) {
     const shotPath = path.join(LOG_DIR, 'error_page.png');
-    await page.screenshot({ path: shotPath, fullPage: true }).catch(() => {});
+    if (activePage && !activePage.isClosed()) {
+      await activePage.screenshot({ path: shotPath, fullPage: true }).catch(() => {});
+    }
     if (fs.existsSync(shotPath)) {
       fs.chmodSync(shotPath, 0o600);
     }
@@ -1108,6 +1450,9 @@ async function main() {
   } finally {
     await context.close().catch(() => {});
     await browser.close().catch(() => {});
+    if (relay) {
+      await relay.close().catch(() => {});
+    }
   }
 }
 
@@ -1123,6 +1468,10 @@ module.exports = {
   parseLoiLoActiveBoxes,
   isRecentTimelineEntry,
   formatSchoolRawText,
+  navigateSettled,
   buildProxyConfig,
   buildLaunchOptions,
+  sanitizeBrowserEnv,
+  shouldIgnoreHttpsErrors,
+  startLocalProxyRelay,
 };
