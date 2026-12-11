@@ -84,8 +84,10 @@ const OCR_MAX_IMAGE_BYTES = Math.max(
     ? Number(process.env.LOILO_OCR_MAX_BYTES)
     : 3 * 1024 * 1024
 );
-const OCR_MAX_TEXT_CHARS = 350;
+const OCR_MAX_TEXT_CHARS = 800;
 const OCR_CACHE_MAX_ENTRIES = 500;
+const OCR_CACHE_MAX_AGE_DAYS = 30;
+const OCR_CACHE_SCHEMA_VERSION = 2;
 
 const ARGS = new Set(process.argv.slice(2));
 const SMOKE_ONLY = ARGS.has('--smoke');
@@ -197,6 +199,58 @@ function isRecentTimelineEntry(dateLine, nowDate = new Date(), lookbackDays = 10
   return false;
 }
 
+function parseTimelineDateMs(dateLine, nowDate = new Date()) {
+  const m = String(dateLine || '').match(/(\d{1,2})月(\d{1,2})日(?:\([^)]*\))?(?:\s*(\d{1,2}):(\d{2}))?/);
+  if (!m) return 0;
+  const month = Number(m[1]);
+  const day = Number(m[2]);
+  const hour = m[3] !== undefined ? Number(m[3]) : 0;
+  const minute = m[4] !== undefined ? Number(m[4]) : 0;
+  const jstNow = new Date(nowDate.getTime() + 9 * 60 * 60 * 1000);
+  const year = jstNow.getUTCFullYear();
+  let bestMs = 0;
+  let bestAbsDiff = Infinity;
+  for (const y of [year, year - 1, year + 1]) {
+    const candMs = Date.UTC(y, month - 1, day, hour, minute) - 9 * 60 * 60 * 1000;
+    const absDiff = Math.abs(nowDate.getTime() - candMs);
+    if (absDiff < bestAbsDiff) {
+      bestAbsDiff = absDiff;
+      bestMs = candMs;
+    }
+  }
+  return bestMs;
+}
+
+function sortOcrCandidatesNewestFirst(candidates) {
+  return [...(candidates || [])].sort((a, b) => {
+    const diff = (Number(b && b.timestampMs) || 0) - (Number(a && a.timestampMs) || 0);
+    if (diff !== 0) return diff;
+    return (Number(a && a.orderIndex) || 0) - (Number(b && b.orderIndex) || 0);
+  });
+}
+
+function maskOcrPii(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[EMAIL]')
+    .replace(/\+81[\s‐‑‒–—−-]?\d{1,4}[\s‐‑‒–—−-]?\d{1,4}[\s‐‑‒–—−-]?\d{3,4}/g, '[TEL]')
+    .replace(/(?<![0-9])0\d{1,4}[‐‑‒–—−-]\d{1,4}[‐‑‒–—−-]\d{3,4}(?![0-9])/g, '[TEL]')
+    .replace(/(?<![0-9])0[789]0\d{8}(?![0-9])/g, '[TEL]');
+}
+
+function escapeOcrBoundaryTags(text) {
+  if (!text) return '';
+  return String(text).replace(/<\s*(\/?)\s*ocr_text\s*>/gi, (_m, slash) =>
+    slash ? '&lt;/ocr_text&gt;' : '&lt;ocr_text&gt;'
+  );
+}
+
+function formatOcrBlock(text, confidence) {
+  const confStr =
+    typeof confidence === 'number' && Number.isFinite(confidence) ? String(Math.round(confidence)) : 'N/A';
+  return `[画像OCR (conf:${confStr}): <ocr_text>${text}</ocr_text>]`;
+}
+
 function cleanOcrText(raw, maxChars = OCR_MAX_TEXT_CHARS) {
   if (!raw) return '';
   let txt = String(raw)
@@ -216,38 +270,86 @@ function cleanOcrText(raw, maxChars = OCR_MAX_TEXT_CHARS) {
       return l;
     })
     .filter((l) => l.length >= 2 && /[A-Za-z0-9\u3040-\u30FF\u4E00-\u9FFF]/.test(l));
-  const joined = lines.join(' / ').replace(/\s{2,}/g, ' ').trim();
+  let joined = lines.join(' / ').replace(/\s{2,}/g, ' ').trim();
   if (joined.replace(/[^A-Za-z0-9\u3040-\u30FF\u4E00-\u9FFF]/g, '').length < 2) {
     return '';
   }
-  return joined.slice(0, maxChars);
+  joined = escapeOcrBoundaryTags(maskOcrPii(joined));
+  if (joined.length > maxChars) {
+    const suffix = '…(省略)';
+    if (maxChars > suffix.length) {
+      return joined.slice(0, maxChars - suffix.length) + suffix;
+    }
+    return joined.slice(0, maxChars);
+  }
+  return joined;
 }
 
-function loadOcrCache(cacheFile = OCR_CACHE_FILE) {
+function pruneOcrCache(
+  cache,
+  {
+    nowMs = Date.now(),
+    maxAgeDays = OCR_CACHE_MAX_AGE_DAYS,
+    maxEntries = OCR_CACHE_MAX_ENTRIES,
+    schemaVersion = OCR_CACHE_SCHEMA_VERSION,
+  } = {}
+) {
+  const maxAgeMs = maxAgeDays * 86400000;
+  const kept = [];
+  for (const [hash, entry] of Object.entries(cache || {})) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.schemaVersion !== schemaVersion) continue;
+    const accessStr = entry.lastAccessedAt || entry.updated_at || '';
+    const accessMs = Date.parse(accessStr);
+    if (!Number.isFinite(accessMs)) continue;
+    if (nowMs - accessMs > maxAgeMs) continue;
+    kept.push([hash, entry, accessMs]);
+  }
+  kept.sort((a, b) => b[2] - a[2]);
+  return Object.fromEntries(kept.slice(0, maxEntries).map(([h, e]) => [h, e]));
+}
+
+function loadOcrCache(cacheFile = OCR_CACHE_FILE, options = {}) {
   try {
     if (!fs.existsSync(cacheFile)) return {};
     const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      console.warn('WARN: OCRキャッシュの形式が不正なため空キャッシュへフォールバックします。');
+      return {};
+    }
+    return pruneOcrCache(parsed, options);
   } catch {
+    console.warn('WARN: OCRキャッシュの読み込みに失敗したため空キャッシュへフォールバックします。');
     return {};
   }
 }
 
-function saveOcrCache(cache, cacheFile = OCR_CACHE_FILE, maxEntries = OCR_CACHE_MAX_ENTRIES) {
+function saveOcrCache(cache, cacheFile = OCR_CACHE_FILE, options = {}) {
+  const opts =
+    typeof options === 'number'
+      ? { maxEntries: options }
+      : options || {};
+  const pruned = pruneOcrCache(cache, opts);
+  const dir = path.dirname(cacheFile);
+  const tmpFile = path.join(
+    dir,
+    `.${path.basename(cacheFile)}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`
+  );
   try {
-    const entries = Object.entries(cache || {});
-    let toSave = cache || {};
-    if (entries.length > maxEntries) {
-      entries.sort((a, b) =>
-        String((b[1] && b[1].updated_at) || '').localeCompare(
-          String((a[1] && a[1].updated_at) || '')
-        )
-      );
-      toSave = Object.fromEntries(entries.slice(0, maxEntries));
-    }
-    writeFileSecure(cacheFile, JSON.stringify(toSave, null, 2) + '\n');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmpFile, JSON.stringify(pruned, null, 2) + '\n', {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.chmodSync(tmpFile, 0o600);
+    fs.renameSync(tmpFile, cacheFile);
+    fs.chmodSync(cacheFile, 0o600);
   } catch {
-    // キャッシュ保存失敗は致命扱いにしない
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore cleanup error
+    }
   }
 }
 
@@ -288,7 +390,12 @@ function createLocalOcrRecognizer(options = {}) {
         throw new Error('local OCR worker unavailable');
       }
       const res = await worker.recognize(buffer);
-      return res && res.data && res.data.text ? res.data.text : '';
+      const text = res && res.data && res.data.text ? res.data.text : '';
+      const confidence =
+        res && res.data && typeof res.data.confidence === 'number'
+          ? Math.round(res.data.confidence)
+          : null;
+      return { text, confidence };
     },
     async close() {
       if (!workerPromise) return;
@@ -301,6 +408,42 @@ function createLocalOcrRecognizer(options = {}) {
   };
 }
 
+async function fetchImageBufferWithRetry(requestCtx, url, { timeoutMs = 10000, retries = 1, stats } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const resp = await requestCtx.get(url, { timeout: timeoutMs });
+      if (!resp.ok()) {
+        const status = resp.status();
+        if (attempt < retries && status >= 500) {
+          if (stats) stats.warnings = (stats.warnings || 0) + 1;
+          await sleep(300);
+          continue;
+        }
+        return null;
+      }
+      return await resp.body();
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err && err.message ? err.message : err);
+      if (stats) {
+        stats.warnings = (stats.warnings || 0) + 1;
+        if (/EPIPE/i.test(msg)) {
+          stats.epipe_warnings = (stats.epipe_warnings || 0) + 1;
+        }
+      }
+      if (attempt < retries) {
+        await sleep(300);
+        continue;
+      }
+    }
+  }
+  if (lastErr) {
+    throw lastErr;
+  }
+  return null;
+}
+
 async function ocrImageBufferWithCache({
   buffer,
   cache,
@@ -308,34 +451,59 @@ async function ocrImageBufferWithCache({
   maxImages = OCR_MAX_IMAGES_PER_RUN,
   maxBytes = OCR_MAX_IMAGE_BYTES,
   maxChars = OCR_MAX_TEXT_CHARS,
+  nowIso = nowJstIso(),
   recognizeFn,
 }) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > maxBytes) {
     if (stats) stats.skipped_size = (stats.skipped_size || 0) + 1;
-    return { text: '', cacheMutated: false };
+    return { text: '', confidence: null, empty: true, cacheMutated: false };
   }
   const hash = crypto.createHash('sha256').update(buffer).digest('hex');
   if (cache && Object.prototype.hasOwnProperty.call(cache, hash)) {
-    if (stats) stats.cache_hits = (stats.cache_hits || 0) + 1;
-    const cachedText =
-      typeof cache[hash] === 'string' ? cache[hash] : String((cache[hash] && cache[hash].text) || '');
-    return { text: cachedText, cacheMutated: false };
+    const entry = cache[hash];
+    if (entry && typeof entry === 'object' && entry.schemaVersion === OCR_CACHE_SCHEMA_VERSION) {
+      if (stats) stats.cache_hits = (stats.cache_hits || 0) + 1;
+      entry.lastAccessedAt = nowIso;
+      const cachedText = String(entry.text || '');
+      const isEmpty = Boolean(entry.empty) || cachedText === '';
+      if (isEmpty && stats) stats.empty_results = (stats.empty_results || 0) + 1;
+      return {
+        text: cachedText,
+        confidence: typeof entry.confidence === 'number' ? entry.confidence : null,
+        empty: isEmpty,
+        cacheMutated: true,
+      };
+    }
   }
   if (stats && (stats.processed || 0) >= maxImages) {
     stats.skipped_limit = (stats.skipped_limit || 0) + 1;
-    return { text: '', cacheMutated: false };
+    return { text: '', confidence: null, empty: true, cacheMutated: false };
   }
   try {
     if (stats) stats.processed = (stats.processed || 0) + 1;
-    const rawText = await recognizeFn(buffer);
+    const rawRes = await recognizeFn(buffer);
+    const rawText = typeof rawRes === 'string' ? rawRes : String((rawRes && rawRes.text) || '');
+    const confidence =
+      rawRes && typeof rawRes === 'object' && typeof rawRes.confidence === 'number'
+        ? Math.round(rawRes.confidence)
+        : null;
     const cleaned = cleanOcrText(rawText, maxChars);
+    const isEmpty = cleaned === '';
+    if (isEmpty && stats) stats.empty_results = (stats.empty_results || 0) + 1;
     if (cache) {
-      cache[hash] = { text: cleaned, updated_at: nowJstIso() };
+      cache[hash] = {
+        schemaVersion: OCR_CACHE_SCHEMA_VERSION,
+        text: cleaned,
+        empty: isEmpty,
+        confidence,
+        updated_at: nowIso,
+        lastAccessedAt: nowIso,
+      };
     }
-    return { text: cleaned, cacheMutated: true };
+    return { text: cleaned, confidence, empty: isEmpty, cacheMutated: true };
   } catch {
     if (stats) stats.failed = (stats.failed || 0) + 1;
-    return { text: '', cacheMutated: false };
+    return { text: '', confidence: null, empty: true, cacheMutated: false };
   }
 }
 
@@ -889,8 +1057,11 @@ async function fetchLoilo(page, context, creds, options = {}) {
       candidates: 0,
       processed: 0,
       cache_hits: 0,
+      empty_results: 0,
       extracted: 0,
       failed: 0,
+      warnings: 0,
+      epipe_warnings: 0,
       skipped_limit: 0,
       skipped_size: 0,
     },
@@ -956,6 +1127,8 @@ async function fetchLoilo(page, context, creds, options = {}) {
   const ocrCache = OCR_ENABLED ? loadOcrCache(OCR_CACHE_FILE) : {};
   let ocrCacheMutated = false;
   const ocrRecognizer = OCR_ENABLED ? createLocalOcrRecognizer() : null;
+  const pendingOcrJobs = [];
+  let ocrOrderCounter = 0;
 
   try {
     for (let i = 0; i < total; i++) {
@@ -1099,6 +1272,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
         .filter((card) => isRecentTimelineEntry(card.dateText))
         .slice(0, 3);
 
+      const courseTlIndex = result.recent_timeline.length;
       if (recentCards.length > 0) {
         for (const card of recentCards) {
           const descLines = String(card.desc || '')
@@ -1108,43 +1282,22 @@ async function fetchLoilo(page, context, creds, options = {}) {
           const isGroup = descLines.some((l) => /^他\d+人/.test(l));
           const sender = card.displayName || descLines[0] || '';
           const target = isGroup ? '全体共有' : descLines[descLines.length - 1] || '';
-          let entryLine = `${card.dateText} (${sender} -> ${target})`;
+          const entryIdx = recentLines.length;
+          recentLines.push(`${card.dateText} (${sender} -> ${target})`);
 
-          if (OCR_ENABLED && ocrRecognizer && Array.isArray(card.thumbUrls) && card.thumbUrls.length > 0) {
-            const ocrSnippets = [];
+          if (OCR_ENABLED && Array.isArray(card.thumbUrls) && card.thumbUrls.length > 0) {
+            const tsMs = parseTimelineDateMs(card.dateText);
             for (const thumbUrl of card.thumbUrls) {
-              result.ocr_stats.candidates += 1;
-              try {
-                const resp = await context.request.get(thumbUrl, { timeout: 10000 });
-                if (!resp.ok()) {
-                  result.ocr_stats.failed += 1;
-                  continue;
-                }
-                const buf = await resp.body();
-                const ocrRes = await ocrImageBufferWithCache({
-                  buffer: buf,
-                  cache: ocrCache,
-                  stats: result.ocr_stats,
-                  maxImages: OCR_MAX_IMAGES_PER_RUN,
-                  maxBytes: OCR_MAX_IMAGE_BYTES,
-                  maxChars: OCR_MAX_TEXT_CHARS,
-                  recognizeFn: (b) => ocrRecognizer.recognize(b),
-                });
-                if (ocrRes.cacheMutated) ocrCacheMutated = true;
-                if (ocrRes.text && !ocrSnippets.includes(ocrRes.text)) {
-                  ocrSnippets.push(ocrRes.text);
-                }
-              } catch {
-                result.ocr_stats.failed += 1;
-              }
-            }
-            if (ocrSnippets.length > 0) {
-              result.ocr_stats.extracted += 1;
-              const combinedOcr = ocrSnippets.join(' / ').slice(0, OCR_MAX_TEXT_CHARS);
-              entryLine += ` [画像OCR: ${combinedOcr}]`;
+              pendingOcrJobs.push({
+                courseTlIndex,
+                entryIdx,
+                dateText: card.dateText,
+                timestampMs: tsMs,
+                orderIndex: ocrOrderCounter++,
+                thumbUrl,
+              });
             }
           }
-          recentLines.push(entryLine);
         }
       } else {
         const tlMain = extractLoiLoMainArea(courseData.tlRaw);
@@ -1171,6 +1324,55 @@ async function fetchLoilo(page, context, creds, options = {}) {
           course_id: courseData.courseId,
           entries: recentLines,
         });
+      }
+    }
+
+    // 全科目横断で投稿日時が新しい順（降順）にソートしてから上限付きで直列OCRを実行
+    if (OCR_ENABLED && ocrRecognizer && pendingOcrJobs.length > 0) {
+      const sortedJobs = sortOcrCandidatesNewestFirst(pendingOcrJobs);
+      const entryOcrMap = new Map();
+      for (const job of sortedJobs) {
+        result.ocr_stats.candidates += 1;
+        try {
+          const buf = await fetchImageBufferWithRetry(context.request, job.thumbUrl, {
+            timeoutMs: 10000,
+            retries: 1,
+            stats: result.ocr_stats,
+          });
+          if (!buf) {
+            result.ocr_stats.failed += 1;
+            continue;
+          }
+          const ocrRes = await ocrImageBufferWithCache({
+            buffer: buf,
+            cache: ocrCache,
+            stats: result.ocr_stats,
+            maxImages: OCR_MAX_IMAGES_PER_RUN,
+            maxBytes: OCR_MAX_IMAGE_BYTES,
+            maxChars: OCR_MAX_TEXT_CHARS,
+            recognizeFn: (b) => ocrRecognizer.recognize(b),
+          });
+          if (ocrRes.cacheMutated) ocrCacheMutated = true;
+          if (ocrRes.text) {
+            const key = `${job.courseTlIndex}:${job.entryIdx}`;
+            if (!entryOcrMap.has(key)) entryOcrMap.set(key, []);
+            const list = entryOcrMap.get(key);
+            if (!list.some((x) => x.text === ocrRes.text)) {
+              list.push({ text: ocrRes.text, confidence: ocrRes.confidence });
+            }
+          }
+        } catch {
+          result.ocr_stats.failed += 1;
+        }
+      }
+
+      for (const [key, items] of entryOcrMap.entries()) {
+        const [cIdxStr, eIdxStr] = key.split(':');
+        const cObj = result.recent_timeline[Number(cIdxStr)];
+        if (!cObj || !Array.isArray(cObj.entries) || !cObj.entries[Number(eIdxStr)]) continue;
+        result.ocr_stats.extracted += 1;
+        const blocks = items.map((it) => formatOcrBlock(it.text, it.confidence)).join(' ');
+        cObj.entries[Number(eIdxStr)] += ` ${blocks}`;
       }
     }
   } finally {
@@ -1426,9 +1628,11 @@ function startLocalProxyRelay(upstreamProxy) {
     });
 
     upstreamSocket.on('error', (err) => {
-      console.error(
-        `WARN: [proxy-relay] CONNECT ${target} socket error: ${err.code || 'UPSTREAM_ERROR'}`
-      );
+      if (!clientSocket.destroyed) {
+        console.error(
+          `WARN: [proxy-relay] CONNECT ${target} socket error: ${err.code || 'UPSTREAM_ERROR'}`
+        );
+      }
       failClient('HTTP/1.1 502 Bad Gateway');
     });
 
@@ -1772,10 +1976,18 @@ module.exports = {
   extractLoiLoMainArea,
   parseLoiLoActiveBoxes,
   isRecentTimelineEntry,
+  parseTimelineDateMs,
+  sortOcrCandidatesNewestFirst,
+  maskOcrPii,
+  escapeOcrBoundaryTags,
+  formatOcrBlock,
   cleanOcrText,
+  pruneOcrCache,
   loadOcrCache,
   saveOcrCache,
+  fetchImageBufferWithRetry,
   ocrImageBufferWithCache,
+  OCR_CACHE_SCHEMA_VERSION,
   formatSchoolRawText,
   waitForPageCondition,
   navigateSettled,
