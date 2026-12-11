@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -11,6 +14,10 @@ const {
   extractLoiLoMainArea,
   parseLoiLoActiveBoxes,
   isRecentTimelineEntry,
+  cleanOcrText,
+  loadOcrCache,
+  saveOcrCache,
+  ocrImageBufferWithCache,
   formatSchoolRawText,
   waitForPageCondition,
   navigateSettled,
@@ -504,4 +511,114 @@ test('waitForPageCondition retries across transient navigation context destructi
   );
   assert.deepEqual(result, { ready: true });
   assert.equal(calls, 3);
+});
+
+test('cleanOcrText collapses CJK spaces, strips noise, and truncates safely', () => {
+  assert.equal(
+    cleanOcrText('提 出 期 限 : 12 月 15 日 (火)\n\n!\n数 学 ワ ー ク p.10-12'),
+    '提出期限 : 12 月 15 日 (火) / 数学ワーク p.10-12'
+  );
+  assert.equal(cleanOcrText('   \n ! . \n  '), '');
+  assert.equal(cleanOcrText('あいうえおかきくけこ', 5), 'あいうえお');
+});
+
+test('ocrImageBufferWithCache caches by SHA-256, enforces limits, and survives OCR errors', async () => {
+  const cache = {};
+  const stats = { processed: 0, cache_hits: 0, failed: 0, skipped_limit: 0, skipped_size: 0 };
+  let recognizeCalls = 0;
+  const recognizeFn = async (buf) => {
+    recognizeCalls += 1;
+    if (buf.toString() === 'broken-img') {
+      throw new Error('decode failed');
+    }
+    return `提 出 物 ${buf.toString()}`;
+  };
+
+  // First call: cache miss -> runs OCR
+  const img1 = Buffer.from('img-one');
+  const r1 = await ocrImageBufferWithCache({
+    buffer: img1,
+    cache,
+    stats,
+    maxImages: 2,
+    maxBytes: 1024,
+    recognizeFn,
+  });
+  assert.equal(r1.text, '提出物 img-one');
+  assert.equal(r1.cacheMutated, true);
+  assert.equal(recognizeCalls, 1);
+
+  // Same image bytes: cache hit -> does NOT call recognizeFn again
+  const r1Again = await ocrImageBufferWithCache({
+    buffer: Buffer.from('img-one'),
+    cache,
+    stats,
+    maxImages: 2,
+    maxBytes: 1024,
+    recognizeFn,
+  });
+  assert.equal(r1Again.text, '提出物 img-one');
+  assert.equal(r1Again.cacheMutated, false);
+  assert.equal(recognizeCalls, 1);
+  assert.equal(stats.cache_hits, 1);
+
+  // Oversized image: skipped without OCR
+  const rBig = await ocrImageBufferWithCache({
+    buffer: Buffer.alloc(2048, 1),
+    cache,
+    stats,
+    maxImages: 2,
+    maxBytes: 1024,
+    recognizeFn,
+  });
+  assert.equal(rBig.text, '');
+  assert.equal(stats.skipped_size, 1);
+
+  // Error during OCR: does not throw, increments failed
+  const rErr = await ocrImageBufferWithCache({
+    buffer: Buffer.from('broken-img'),
+    cache,
+    stats,
+    maxImages: 2,
+    maxBytes: 1024,
+    recognizeFn,
+  });
+  assert.equal(rErr.text, '');
+  assert.equal(stats.failed, 1);
+  assert.equal(stats.processed, 2);
+
+  // Exceeding maxImages limit: skipped
+  const rLimit = await ocrImageBufferWithCache({
+    buffer: Buffer.from('img-three'),
+    cache,
+    stats,
+    maxImages: 2,
+    maxBytes: 1024,
+    recognizeFn,
+  });
+  assert.equal(rLimit.text, '');
+  assert.equal(stats.skipped_limit, 1);
+  assert.equal(recognizeCalls, 2);
+});
+
+test('saveOcrCache and loadOcrCache persist with 0600 mode and prune oldest entries', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'school-sync-ocr-test-'));
+  const cachePath = path.join(tmpDir, 'ocr_cache.json');
+  try {
+    saveOcrCache(
+      {
+        h1: { text: 'old', updated_at: '2026-12-01T00:00:00+09:00' },
+        h2: { text: 'mid', updated_at: '2026-12-05T00:00:00+09:00' },
+        h3: { text: 'new', updated_at: '2026-12-10T00:00:00+09:00' },
+      },
+      cachePath,
+      2
+    );
+    const mode = fs.statSync(cachePath).mode & 0o777;
+    assert.equal(mode, 0o600);
+    const loaded = loadOcrCache(cachePath);
+    assert.deepEqual(Object.keys(loaded).sort(), ['h2', 'h3']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -10,7 +10,9 @@
     "test": "node --test tests/test_fetch_school.mjs && python3 -m unittest discover -s tests -v"
   },
   "dependencies": {
+    "@tesseract.js-data/jpn": "^1.0.0",
     "dotenv": "^16.4.7",
-    "playwright": "^1.50.0"
+    "playwright": "^1.50.0",
+    "tesseract.js": "^7.0.0"
   }
 }

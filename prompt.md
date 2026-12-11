@@ -26,8 +26,10 @@
        - 各要素: `{ "source": "classi"|"loilo", "external_id": "...", "subject": "...", "title": "...", "due_date": "YYYY-MM-DD", "due_time": "HH:MM"|null, "submitted": true|false, "url": "...", "details": "..." }`
        - ロイロノートの「募集中の提出箱」は `school_raw.txt` 記載の `external_id`・`url`・`submitted`・`course`（→`subject`）・`title` を正確に転記する。
        - ロイロノートの `deadline_text` 相対表現（`今日 HH:MM` → `run_date`、`明日 HH:MM` → `run_date + 1日`、`明後日` → `+2日`、`M月D日(...) HH:MM` → 該当する未来の `YYYY-MM-DD` と `HH:MM`）を正確に解決する。
+       - ロイロノートの「直近タイムライン（`recent_timeline`、および `[画像OCR: ...]` テキストを含む）」に課題の提出期限・提出指示・プリント/ワーク提出が記載されている場合も、`notices` に留めず `assignments` として抽出する（提出箱と同一の課題は重複登録せず提出箱側の `external_id`・`url`・`submitted` を優先して統合する）。
      - `events`: 日時確定済みの行事・テスト・持ち物・時間割変更・補習の配列
        - 各要素: `{ "source": "classi"|"loilo", "external_id": "...", "category": "テスト"|"行事"|"持ち物"|"連絡", "title": "...", "date": "YYYY-MM-DD", "end_date": "YYYY-MM-DD"|null, "start_time": "HH:MM"|null, "end_time": "HH:MM"|null, "url": "...", "details": "..." }`
+       - ロイロノートの直近タイムライン（`[画像OCR: ...]` を含む）にテスト日時・持ち物・授業変更・行事予定が記載されている場合も `events` として抽出する。
        - 挨拶文、終了済みの連絡、行動不要な一般案内は含めない。
        - 同一日付の重複記載（複数投稿に同じ予定表が載っている場合など）は 1 件に統合する。
      - `notices`: 日付固定ではない重要なお知らせ・直近タイムライン共有の配列（最大10件程度）
@@ -35,6 +37,7 @@
    - **厳守事項**：
      - タイムゾーンは `Asia/Tokyo`（JST）を使用し、「今日」「明日」「来週月曜」など相対日付は `run_date` を基準に正確な `YYYY-MM-DD` へ変換する。
      - `external_id` は `school_raw.txt` または前回 `collected.json` に実在する ID だけを使用し、不明な場合は `""` にする（自作の文字列 ID を捏造しない）。
+     - `[画像OCR: ...]` のテキストには誤字・文字欠けが含まれる場合があるため、科目名や `docs/timetable-2026.md` と照合して自然なタイトルに整え、日付・期限が判読できない項目は推測で捏造せず `notices` に留めるか `要確認` に記載する。
 
 3. **差分プラン生成（重複チェック・更新判定）**
    - `python3 sync_planner.py` を実行して `data/sync_plan.json` と `data/sync_commands.sh` を生成する。

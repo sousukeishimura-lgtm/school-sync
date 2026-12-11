@@ -62,6 +62,30 @@ const LOG_DIR = path.join(BASE_DIR, 'logs');
 const STORAGE_STATE_FILE = path.join(DATA_DIR, 'loilo_state.json');
 const OUTPUT_TXT_FILE = path.join(DATA_DIR, 'school_raw.txt');
 const OUTPUT_JSON_FILE = process.env.RAW_SCRAPE_OUT || path.join(DATA_DIR, 'raw_scrape.json');
+const OCR_CACHE_FILE = path.join(DATA_DIR, 'ocr_cache.json');
+const OCR_LANG_CACHE_DIR = path.join(DATA_DIR, 'ocr_lang_cache');
+const OCR_LANG_PATH = path.join(
+  BASE_DIR,
+  'node_modules',
+  '@tesseract.js-data',
+  'jpn',
+  '4.0.0_best_int'
+);
+const OCR_ENABLED = process.env.LOILO_OCR_ENABLED !== 'false';
+const OCR_MAX_IMAGES_PER_RUN = Math.max(
+  0,
+  Number.isFinite(Number(process.env.LOILO_OCR_MAX_IMAGES))
+    ? Number(process.env.LOILO_OCR_MAX_IMAGES)
+    : 15
+);
+const OCR_MAX_IMAGE_BYTES = Math.max(
+  1024,
+  Number.isFinite(Number(process.env.LOILO_OCR_MAX_BYTES))
+    ? Number(process.env.LOILO_OCR_MAX_BYTES)
+    : 3 * 1024 * 1024
+);
+const OCR_MAX_TEXT_CHARS = 350;
+const OCR_CACHE_MAX_ENTRIES = 500;
 
 const ARGS = new Set(process.argv.slice(2));
 const SMOKE_ONLY = ARGS.has('--smoke');
@@ -171,6 +195,148 @@ function isRecentTimelineEntry(dateLine, nowDate = new Date(), lookbackDays = 10
     if (diffDays >= -1 && diffDays <= lookbackDays) return true;
   }
   return false;
+}
+
+function cleanOcrText(raw, maxChars = OCR_MAX_TEXT_CHARS) {
+  if (!raw) return '';
+  let txt = String(raw)
+    .replace(/\r/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ');
+  const lines = txt
+    .split('\n')
+    .map((line) => {
+      let l = line.replace(/[ \t]+/g, ' ').trim();
+      // Collapse Tesseract's inter-character spaces between Japanese/CJK characters
+      for (let pass = 0; pass < 2; pass++) {
+        l = l.replace(
+          /([\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF])\s+([\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF])/g,
+          '$1$2'
+        );
+      }
+      return l;
+    })
+    .filter((l) => l.length >= 2 && /[A-Za-z0-9\u3040-\u30FF\u4E00-\u9FFF]/.test(l));
+  const joined = lines.join(' / ').replace(/\s{2,}/g, ' ').trim();
+  if (joined.replace(/[^A-Za-z0-9\u3040-\u30FF\u4E00-\u9FFF]/g, '').length < 2) {
+    return '';
+  }
+  return joined.slice(0, maxChars);
+}
+
+function loadOcrCache(cacheFile = OCR_CACHE_FILE) {
+  try {
+    if (!fs.existsSync(cacheFile)) return {};
+    const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveOcrCache(cache, cacheFile = OCR_CACHE_FILE, maxEntries = OCR_CACHE_MAX_ENTRIES) {
+  try {
+    const entries = Object.entries(cache || {});
+    let toSave = cache || {};
+    if (entries.length > maxEntries) {
+      entries.sort((a, b) =>
+        String((b[1] && b[1].updated_at) || '').localeCompare(
+          String((a[1] && a[1].updated_at) || '')
+        )
+      );
+      toSave = Object.fromEntries(entries.slice(0, maxEntries));
+    }
+    writeFileSecure(cacheFile, JSON.stringify(toSave, null, 2) + '\n');
+  } catch {
+    // キャッシュ保存失敗は致命扱いにしない
+  }
+}
+
+function createLocalOcrRecognizer(options = {}) {
+  const langPath = options.langPath || OCR_LANG_PATH;
+  const cachePath = options.cachePath || OCR_LANG_CACHE_DIR;
+  let workerPromise = null;
+  let unavailable = false;
+
+  const getWorker = async () => {
+    if (unavailable) return null;
+    if (!workerPromise) {
+      workerPromise = (async () => {
+        if (!fs.existsSync(path.join(langPath, 'jpn.traineddata.gz'))) {
+          unavailable = true;
+          return null;
+        }
+        const { createWorker } = require('tesseract.js');
+        fs.mkdirSync(cachePath, { recursive: true, mode: 0o700 });
+        fs.chmodSync(cachePath, 0o700);
+        return createWorker('jpn', 1, {
+          langPath,
+          cachePath,
+          gzip: true,
+        });
+      })().catch(() => {
+        unavailable = true;
+        return null;
+      });
+    }
+    return workerPromise;
+  };
+
+  return {
+    async recognize(buffer) {
+      const worker = await getWorker();
+      if (!worker) {
+        throw new Error('local OCR worker unavailable');
+      }
+      const res = await worker.recognize(buffer);
+      return res && res.data && res.data.text ? res.data.text : '';
+    },
+    async close() {
+      if (!workerPromise) return;
+      const worker = await workerPromise.catch(() => null);
+      if (worker && typeof worker.terminate === 'function') {
+        await worker.terminate().catch(() => {});
+      }
+      workerPromise = null;
+    },
+  };
+}
+
+async function ocrImageBufferWithCache({
+  buffer,
+  cache,
+  stats,
+  maxImages = OCR_MAX_IMAGES_PER_RUN,
+  maxBytes = OCR_MAX_IMAGE_BYTES,
+  maxChars = OCR_MAX_TEXT_CHARS,
+  recognizeFn,
+}) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > maxBytes) {
+    if (stats) stats.skipped_size = (stats.skipped_size || 0) + 1;
+    return { text: '', cacheMutated: false };
+  }
+  const hash = crypto.createHash('sha256').update(buffer).digest('hex');
+  if (cache && Object.prototype.hasOwnProperty.call(cache, hash)) {
+    if (stats) stats.cache_hits = (stats.cache_hits || 0) + 1;
+    const cachedText =
+      typeof cache[hash] === 'string' ? cache[hash] : String((cache[hash] && cache[hash].text) || '');
+    return { text: cachedText, cacheMutated: false };
+  }
+  if (stats && (stats.processed || 0) >= maxImages) {
+    stats.skipped_limit = (stats.skipped_limit || 0) + 1;
+    return { text: '', cacheMutated: false };
+  }
+  try {
+    if (stats) stats.processed = (stats.processed || 0) + 1;
+    const rawText = await recognizeFn(buffer);
+    const cleaned = cleanOcrText(rawText, maxChars);
+    if (cache) {
+      cache[hash] = { text: cleaned, updated_at: nowJstIso() };
+    }
+    return { text: cleaned, cacheMutated: true };
+  } catch {
+    if (stats) stats.failed = (stats.failed || 0) + 1;
+    return { text: '', cacheMutated: false };
+  }
 }
 
 function formatSchoolRawText(payload) {
@@ -718,6 +884,16 @@ async function fetchLoilo(page, context, creds, options = {}) {
     visited_courses: [],
     active_submissions: [],
     recent_timeline: [],
+    ocr_stats: {
+      enabled: OCR_ENABLED,
+      candidates: 0,
+      processed: 0,
+      cache_hits: 0,
+      extracted: 0,
+      failed: 0,
+      skipped_limit: 0,
+      skipped_size: 0,
+    },
   };
 
   const auth = await loginLoiloIfNeeded(page, context, creds, {
@@ -777,136 +953,232 @@ async function fetchLoilo(page, context, creds, options = {}) {
     return result;
   }
 
-  for (let i = 0; i < total; i++) {
-    const meta = courseList.items[i];
-    const courseData = await page.evaluate(
-      async ({ idx, courseSel, tabSel }) => {
-        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-        const items = Array.from(document.querySelectorAll(courseSel));
-        const item = items[idx];
-        if (!item) return { missing: true };
-        item.click();
-        await wait(450);
-        const m = location.href.match(/\/_\/(\d+)/);
-        const courseId = m ? m[1] : '';
+  const ocrCache = OCR_ENABLED ? loadOcrCache(OCR_CACHE_FILE) : {};
+  let ocrCacheMutated = false;
+  const ocrRecognizer = OCR_ENABLED ? createLocalOcrRecognizer() : null;
 
-        let subRaw = '';
-        const subTab = Array.from(document.querySelectorAll(tabSel)).find((t) =>
-          t.innerText.includes('提出箱')
-        );
-        if (subTab) {
-          subTab.click();
-          await wait(550);
-          subRaw = document.body ? document.body.innerText : '';
-        }
-
-        let tlRaw = '';
-        const tlTab = Array.from(document.querySelectorAll(tabSel)).find((t) =>
-          t.innerText.includes('タイムライン')
-        );
-        if (tlTab) {
-          tlTab.click();
-          await wait(450);
-          tlRaw = document.body ? document.body.innerText : '';
-        }
-        return { courseId, subRaw, tlRaw };
-      },
-      { idx: i, courseSel: SELECTORS.LOILO.COURSE_ITEM, tabSel: SELECTORS.LOILO.COURSE_MENU_TAB }
-    );
-
-    if (!courseData || courseData.missing) continue;
-    result.visited_courses.push(meta.name);
-
-    const subMain = extractLoiLoMainArea(courseData.subRaw);
-    const activeBoxes = parseLoiLoActiveBoxes(subMain);
-
-    for (const box of activeBoxes) {
-      const boxDetail = await page.evaluate(
-        async ({ targetTitle, tabSel }) => {
+  try {
+    for (let i = 0; i < total; i++) {
+      const meta = courseList.items[i];
+      const courseData = await page.evaluate(
+        async ({ idx, courseSel, tabSel }) => {
           const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          const items = Array.from(document.querySelectorAll(courseSel));
+          const item = items[idx];
+          if (!item) return { missing: true };
+          item.click();
+          await wait(450);
+          const m = location.href.match(/\/_\/(\d+)/);
+          const courseId = m ? m[1] : '';
+
+          let subRaw = '';
           const subTab = Array.from(document.querySelectorAll(tabSel)).find((t) =>
             t.innerText.includes('提出箱')
           );
           if (subTab) {
             subTab.click();
-            await wait(450);
+            await wait(550);
+            subRaw = document.body ? document.body.innerText : '';
           }
-          const boxEl = Array.from(document.querySelectorAll('*')).find(
-            (el) =>
-              el.children.length === 0 &&
-              el.offsetParent !== null &&
-              !el.closest('.courseListItem, .courseMenu, .courseMenuTab') &&
-              el.textContent &&
-              el.textContent.trim() === targetTitle
+
+          let tlRaw = '';
+          let tlCards = [];
+          const tlTab = Array.from(document.querySelectorAll(tabSel)).find((t) =>
+            t.innerText.includes('タイムライン')
           );
-          if (boxEl) {
-            boxEl.click();
-            await wait(650);
+          if (tlTab) {
+            tlTab.click();
+            await wait(750);
+            tlRaw = document.body ? document.body.innerText : '';
+            tlCards = Array.from(document.querySelectorAll('.timelineEntry'))
+              .slice(0, 10)
+              .map((el) => {
+                const dateText = (el.querySelector('.timelineDate')?.innerText || '').trim();
+                const displayName = (el.querySelector('.timelineDisplayName')?.innerText || '').trim();
+                const desc = (el.querySelector('.timelineEntryDesc')?.innerText || '').trim();
+                const thumbUrls = Array.from(
+                  el.querySelectorAll(
+                    '.timelineEntryThumb img.documentThumbnailImage, .documentThumbnail img'
+                  )
+                )
+                  .filter((img) => {
+                    const src = img.currentSrc || img.src || '';
+                    return (
+                      /^https?:\/\//.test(src) &&
+                      img.complete &&
+                      img.naturalWidth >= 64 &&
+                      img.naturalHeight >= 64
+                    );
+                  })
+                  .map((img) => img.currentSrc || img.src);
+                return {
+                  dateText,
+                  displayName,
+                  desc,
+                  thumbUrls: Array.from(new Set(thumbUrls)).slice(0, 2),
+                };
+              });
           }
-          return {
-            url: location.href,
-            body: document.body ? document.body.innerText : '',
-          };
+          return { courseId, subRaw, tlRaw, tlCards };
         },
-        { targetTitle: box.title, tabSel: SELECTORS.LOILO.COURSE_MENU_TAB }
+        { idx: i, courseSel: SELECTORS.LOILO.COURSE_ITEM, tabSel: SELECTORS.LOILO.COURSE_MENU_TAB }
       );
 
-      const subMatch = (boxDetail.url || '').match(/\/_\/(\d+)\/submissions\/(\d+)/);
-      const externalId = subMatch ? `${subMatch[1]}-sub-${subMatch[2]}` : '';
-      const detailMain = extractLoiLoMainArea(boxDetail.body);
+      if (!courseData || courseData.missing) continue;
+      result.visited_courses.push(meta.name);
 
-      let submitted = /提出済/.test(meta.badge) && !/募集中/.test(meta.badge);
-      if (!submitted && result.student_name) {
-        const lines = detailMain
+      const subMain = extractLoiLoMainArea(courseData.subRaw);
+      const activeBoxes = parseLoiLoActiveBoxes(subMain);
+
+      for (const box of activeBoxes) {
+        const boxDetail = await page.evaluate(
+          async ({ targetTitle, tabSel }) => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const subTab = Array.from(document.querySelectorAll(tabSel)).find((t) =>
+              t.innerText.includes('提出箱')
+            );
+            if (subTab) {
+              subTab.click();
+              await wait(450);
+            }
+            const boxEl = Array.from(document.querySelectorAll('*')).find(
+              (el) =>
+                el.children.length === 0 &&
+                el.offsetParent !== null &&
+                !el.closest('.courseListItem, .courseMenu, .courseMenuTab') &&
+                el.textContent &&
+                el.textContent.trim() === targetTitle
+            );
+            if (boxEl) {
+              boxEl.click();
+              await wait(650);
+            }
+            return {
+              url: location.href,
+              body: document.body ? document.body.innerText : '',
+            };
+          },
+          { targetTitle: box.title, tabSel: SELECTORS.LOILO.COURSE_MENU_TAB }
+        );
+
+        const subMatch = (boxDetail.url || '').match(/\/_\/(\d+)\/submissions\/(\d+)/);
+        const externalId = subMatch ? `${subMatch[1]}-sub-${subMatch[2]}` : '';
+        const detailMain = extractLoiLoMainArea(boxDetail.body);
+
+        let submitted = /提出済/.test(meta.badge) && !/募集中/.test(meta.badge);
+        if (!submitted && result.student_name) {
+          const lines = detailMain
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const nameIdx = lines.findIndex(
+            (l) => l.replace(/\s+/g, '') === result.student_name.replace(/\s+/g, '')
+          );
+          if (nameIdx >= 0 && nameIdx + 1 < lines.length) {
+            const nextLine = lines[nameIdx + 1];
+            if (/\d{1,2}月\d{1,2}日|\d{1,2}:\d{2}|提出済|提出完了/.test(nextLine)) {
+              submitted = true;
+            }
+          }
+        }
+
+        result.active_submissions.push({
+          course: meta.name,
+          course_id: courseData.courseId,
+          badge: meta.badge,
+          title: box.title,
+          deadline_text: box.deadline_text,
+          external_id: externalId,
+          url: boxDetail.url,
+          submitted,
+        });
+      }
+
+      const recentLines = [];
+      const recentCards = (courseData.tlCards || [])
+        .filter((card) => isRecentTimelineEntry(card.dateText))
+        .slice(0, 3);
+
+      if (recentCards.length > 0) {
+        for (const card of recentCards) {
+          const descLines = String(card.desc || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const isGroup = descLines.some((l) => /^他\d+人/.test(l));
+          const sender = card.displayName || descLines[0] || '';
+          const target = isGroup ? '全体共有' : descLines[descLines.length - 1] || '';
+          let entryLine = `${card.dateText} (${sender} -> ${target})`;
+
+          if (OCR_ENABLED && ocrRecognizer && Array.isArray(card.thumbUrls) && card.thumbUrls.length > 0) {
+            const ocrSnippets = [];
+            for (const thumbUrl of card.thumbUrls) {
+              result.ocr_stats.candidates += 1;
+              try {
+                const resp = await context.request.get(thumbUrl, { timeout: 10000 });
+                if (!resp.ok()) {
+                  result.ocr_stats.failed += 1;
+                  continue;
+                }
+                const buf = await resp.body();
+                const ocrRes = await ocrImageBufferWithCache({
+                  buffer: buf,
+                  cache: ocrCache,
+                  stats: result.ocr_stats,
+                  maxImages: OCR_MAX_IMAGES_PER_RUN,
+                  maxBytes: OCR_MAX_IMAGE_BYTES,
+                  maxChars: OCR_MAX_TEXT_CHARS,
+                  recognizeFn: (b) => ocrRecognizer.recognize(b),
+                });
+                if (ocrRes.cacheMutated) ocrCacheMutated = true;
+                if (ocrRes.text && !ocrSnippets.includes(ocrRes.text)) {
+                  ocrSnippets.push(ocrRes.text);
+                }
+              } catch {
+                result.ocr_stats.failed += 1;
+              }
+            }
+            if (ocrSnippets.length > 0) {
+              result.ocr_stats.extracted += 1;
+              const combinedOcr = ocrSnippets.join(' / ').slice(0, OCR_MAX_TEXT_CHARS);
+              entryLine += ` [画像OCR: ${combinedOcr}]`;
+            }
+          }
+          recentLines.push(entryLine);
+        }
+      } else {
+        const tlMain = extractLoiLoMainArea(courseData.tlRaw);
+        const tlLines = tlMain
           .split('\n')
           .map((l) => l.trim())
           .filter(Boolean);
-        const nameIdx = lines.findIndex(
-          (l) => l.replace(/\s+/g, '') === result.student_name.replace(/\s+/g, '')
-        );
-        if (nameIdx >= 0 && nameIdx + 1 < lines.length) {
-          const nextLine = lines[nameIdx + 1];
-          if (/\d{1,2}月\d{1,2}日|\d{1,2}:\d{2}|提出済|提出完了/.test(nextLine)) {
-            submitted = true;
+        for (let j = 0; j < Math.min(tlLines.length, 40); j++) {
+          if (isRecentTimelineEntry(tlLines[j])) {
+            const isGroup = j >= 1 && /^他\d+人/.test(tlLines[j - 1]);
+            const sender = isGroup
+              ? tlLines[Math.max(0, j - 4)] || tlLines[Math.max(0, j - 3)] || ''
+              : tlLines[Math.max(0, j - 2)] || '';
+            const target = isGroup ? '全体共有' : tlLines[Math.max(0, j - 1)] || '';
+            recentLines.push(`${tlLines[j]} (${sender} -> ${target})`);
+            if (recentLines.length >= 3) break;
           }
         }
       }
 
-      result.active_submissions.push({
-        course: meta.name,
-        course_id: courseData.courseId,
-        badge: meta.badge,
-        title: box.title,
-        deadline_text: box.deadline_text,
-        external_id: externalId,
-        url: boxDetail.url,
-        submitted,
-      });
-    }
-
-    const tlMain = extractLoiLoMainArea(courseData.tlRaw);
-    const tlLines = tlMain
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const recentLines = [];
-    for (let j = 0; j < Math.min(tlLines.length, 40); j++) {
-      if (isRecentTimelineEntry(tlLines[j])) {
-        const isGroup = j >= 1 && /^他\d+人/.test(tlLines[j - 1]);
-        const sender = isGroup
-          ? tlLines[Math.max(0, j - 4)] || tlLines[Math.max(0, j - 3)] || ''
-          : tlLines[Math.max(0, j - 2)] || '';
-        const target = isGroup ? '全体共有' : tlLines[Math.max(0, j - 1)] || '';
-        recentLines.push(`${tlLines[j]} (${sender} -> ${target})`);
-        if (recentLines.length >= 3) break;
+      if (recentLines.length > 0) {
+        result.recent_timeline.push({
+          course: meta.name,
+          course_id: courseData.courseId,
+          entries: recentLines,
+        });
       }
     }
-    if (recentLines.length > 0) {
-      result.recent_timeline.push({
-        course: meta.name,
-        course_id: courseData.courseId,
-        entries: recentLines,
-      });
+  } finally {
+    if (ocrRecognizer) {
+      await ocrRecognizer.close().catch(() => {});
+    }
+    if (ocrCacheMutated) {
+      saveOcrCache(ocrCache, OCR_CACHE_FILE);
     }
   }
 
@@ -1439,7 +1711,8 @@ async function main() {
       return;
     }
 
-    const stableHashInput = JSON.stringify({ classi, loilo })
+    const { ocr_stats: _ignoredOcrStats, ...loiloForHash } = loilo || {};
+    const stableHashInput = JSON.stringify({ classi, loilo: loiloForHash })
       .replace(/見ました\\n既読\\n\d+\\n\d+/g, '見ました\\n既読')
       .replace(/未読：\d+件/g, '未読');
     const contentHash = crypto.createHash('sha256').update(stableHashInput).digest('hex').slice(0, 16);
@@ -1466,6 +1739,7 @@ async function main() {
         loilo_status: loilo.status,
         loilo_courses: loilo.visited_courses.length,
         loilo_active_submissions: loilo.active_submissions.length,
+        loilo_ocr: loilo.ocr_stats || null,
       })
     );
   } catch (err) {
@@ -1498,6 +1772,10 @@ module.exports = {
   extractLoiLoMainArea,
   parseLoiLoActiveBoxes,
   isRecentTimelineEntry,
+  cleanOcrText,
+  loadOcrCache,
+  saveOcrCache,
+  ocrImageBufferWithCache,
   formatSchoolRawText,
   waitForPageCondition,
   navigateSettled,
