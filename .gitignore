@@ -8,3 +8,11 @@ __pycache__/
 *.pyc
 .DS_Store
 chrome-profile/
+*.age
+*.key
+credentials.json
+token.json
+*.log
+*.png
+*.jpg
+*.html
