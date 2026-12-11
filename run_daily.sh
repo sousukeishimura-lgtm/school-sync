@@ -133,6 +133,20 @@ fi
 
 # 第2段: 抽出済みテキストのみを agy へ渡して整理・カレンダー登録
 if [ "$SKIPPED_UNCHANGED" -eq 0 ]; then
+  # Linux VM 入れ替え時の gnome-keyring / D-Bus 自己復旧
+  if [ -f "$HOME/workspace/school-daily/ensure-keyring.sh" ]; then
+    KEYRING_RC=0
+    set +euo pipefail
+    # shellcheck disable=SC1091
+    source "$HOME/workspace/school-daily/ensure-keyring.sh"
+    KEYRING_RC=$?
+    set -euo pipefail
+    if [ "$KEYRING_RC" -ne 0 ]; then
+      echo "ERROR: ensure-keyring.sh failed with exit code ${KEYRING_RC}"
+      exit 1
+    fi
+  fi
+
   rm -f "$DATA_DIR/sync_plan.json" "$DATA_DIR/sync_commands.sh"
   PROMPT_BODY="$(cat "$BASE_DIR/prompt.md")"
   AGY_CMD_ARGS=(
