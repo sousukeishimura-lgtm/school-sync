@@ -24,8 +24,12 @@ const {
   loadOcrCache,
   saveOcrCache,
   fetchImageBufferWithRetry,
+  fetchImageBufferInPage,
+  collectOcrCandidateBuffer,
+  processPendingOcrJobs,
   ocrImageBufferWithCache,
   OCR_CACHE_SCHEMA_VERSION,
+  OCR_MAX_TOTAL_BYTES,
   formatSchoolRawText,
   waitForPageCondition,
   navigateSettled,
@@ -794,4 +798,193 @@ test('fetchImageBufferWithRetry retries once on EPIPE and records warning stats'
   assert.equal(attempts, 2);
   assert.equal(stats.warnings, 1);
   assert.equal(stats.epipe_warnings, 1);
+});
+
+test('collectOcrCandidateBuffer + processPendingOcrJobs fetches immediately during crawl, OCRs newest-first, and releases buffers', async () => {
+  const now = new Date('2026-12-11T13:00:00+09:00');
+  const pendingJobs = [];
+  const memoryBudget = { usedBytes: 0 };
+  const stats = {
+    candidates: 0,
+    processed: 0,
+    cache_hits: 0,
+    empty_results: 0,
+    failed: 0,
+    skipped_limit: 0,
+    skipped_size: 0,
+    skipped_memory_limit: 0,
+  };
+  const events = [];
+
+  const crawlPlan = [
+    { courseTlIndex: 0, entryIdx: 0, dateText: '12月5日(土) 09:00', payload: 'old-course-0' },
+    { courseTlIndex: 1, entryIdx: 0, dateText: '12月11日(金) 12:00', payload: 'newest-course-1' },
+    { courseTlIndex: 2, entryIdx: 0, dateText: '12月9日(水) 18:00', payload: 'mid-course-2' },
+  ];
+
+  // Phase A: immediate download during crawl
+  for (let i = 0; i < crawlPlan.length; i++) {
+    const item = crawlPlan[i];
+    const ok = await collectOcrCandidateBuffer({
+      jobMeta: {
+        courseTlIndex: item.courseTlIndex,
+        entryIdx: item.entryIdx,
+        dateText: item.dateText,
+        timestampMs: parseTimelineDateMs(item.dateText, now),
+        orderIndex: i,
+      },
+      fetchBufferFn: async () => {
+        events.push(`fetch:${item.payload}`);
+        return Buffer.from(item.payload);
+      },
+      pendingJobs,
+      memoryBudget,
+      stats,
+      maxImageBytes: 1024,
+      maxTotalBytes: 4096,
+    });
+    assert.equal(ok, true);
+  }
+  assert.equal(pendingJobs.length, 3);
+
+  // Phase B: post-crawl newest-first OCR with maxImages = 2
+  const cache = {};
+  const { entryOcrMap, cacheMutated } = await processPendingOcrJobs({
+    pendingJobs,
+    cache,
+    stats,
+    maxImages: 2,
+    maxImageBytes: 1024,
+    recognizeFn: async (buf) => {
+      events.push(`ocr:${buf.toString()}`);
+      return { text: `課題 ${buf.toString()}`, confidence: 90 };
+    },
+  });
+
+  assert.equal(cacheMutated, true);
+  assert.deepEqual(events, [
+    'fetch:old-course-0',
+    'fetch:newest-course-1',
+    'fetch:mid-course-2',
+    'ocr:newest-course-1',
+    'ocr:mid-course-2',
+  ]);
+  assert.equal(stats.candidates, 3);
+  assert.equal(stats.processed, 2);
+  assert.equal(stats.skipped_limit, 1);
+  assert.equal(entryOcrMap.has('1:0'), true);
+  assert.equal(entryOcrMap.has('2:0'), true);
+  assert.equal(entryOcrMap.has('0:0'), false);
+  // Every buffer reference must be released after OCR/skip
+  for (const job of pendingJobs) {
+    assert.equal(job.buffer, null);
+  }
+});
+
+test('collectOcrCandidateBuffer safely skips images when total memory cap is reached', async () => {
+  assert.equal(OCR_MAX_TOTAL_BYTES >= 20 * 1024 * 1024, true);
+
+  const pendingJobs = [];
+  const memoryBudget = { usedBytes: 0 };
+  const stats = {
+    candidates: 0,
+    failed: 0,
+    skipped_size: 0,
+    skipped_memory_limit: 0,
+  };
+  let fetchCalls = 0;
+
+  // Image 1 (60 bytes) -> accepted (total 60 / 100)
+  const ok1 = await collectOcrCandidateBuffer({
+    jobMeta: { courseTlIndex: 0, entryIdx: 0, timestampMs: 100, orderIndex: 0 },
+    fetchBufferFn: async () => {
+      fetchCalls += 1;
+      return Buffer.alloc(60, 1);
+    },
+    pendingJobs,
+    memoryBudget,
+    stats,
+    maxImageBytes: 80,
+    maxTotalBytes: 100,
+  });
+  assert.equal(ok1, true);
+
+  // Image 2 (50 bytes) -> would push total to 110 > 100 -> skipped safely
+  const ok2 = await collectOcrCandidateBuffer({
+    jobMeta: { courseTlIndex: 1, entryIdx: 0, timestampMs: 200, orderIndex: 1 },
+    fetchBufferFn: async () => {
+      fetchCalls += 1;
+      return Buffer.alloc(50, 2);
+    },
+    pendingJobs,
+    memoryBudget,
+    stats,
+    maxImageBytes: 80,
+    maxTotalBytes: 100,
+  });
+  assert.equal(ok2, false);
+
+  // Image 3 (40 bytes) -> fits remaining 40 bytes -> accepted (total 100 / 100)
+  const ok3 = await collectOcrCandidateBuffer({
+    jobMeta: { courseTlIndex: 2, entryIdx: 0, timestampMs: 300, orderIndex: 2 },
+    fetchBufferFn: async () => {
+      fetchCalls += 1;
+      return Buffer.alloc(40, 3);
+    },
+    pendingJobs,
+    memoryBudget,
+    stats,
+    maxImageBytes: 80,
+    maxTotalBytes: 100,
+  });
+  assert.equal(ok3, true);
+
+  // Image 4 -> already at 100 / 100 -> skipped before even calling fetchBufferFn
+  const ok4 = await collectOcrCandidateBuffer({
+    jobMeta: { courseTlIndex: 3, entryIdx: 0, timestampMs: 400, orderIndex: 3 },
+    fetchBufferFn: async () => {
+      fetchCalls += 1;
+      return Buffer.alloc(10, 4);
+    },
+    pendingJobs,
+    memoryBudget,
+    stats,
+    maxImageBytes: 80,
+    maxTotalBytes: 100,
+  });
+  assert.equal(ok4, false);
+  assert.equal(fetchCalls, 3);
+  assert.equal(memoryBudget.usedBytes, 100);
+  assert.equal(pendingJobs.length, 2);
+  assert.equal(stats.candidates, 4);
+  assert.equal(stats.skipped_memory_limit, 2);
+  assert.equal(stats.failed, 0);
+});
+
+test('fetchImageBufferInPage decodes base64 to Buffer and retries once on transient error', async () => {
+  let attempts = 0;
+  const stats = { warnings: 0, epipe_warnings: 0 };
+  const fakePage = {
+    async evaluate() {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('Failed to fetch');
+      }
+      return {
+        ok: true,
+        status: 200,
+        base64: Buffer.from('in-page-png-bytes').toString('base64'),
+      };
+    },
+  };
+
+  const buf = await fetchImageBufferInPage(fakePage, 'https://loilonote-assets.loilo.tv/a.png', {
+    timeoutMs: 1000,
+    retries: 1,
+    maxBytes: 1024,
+    stats,
+  });
+  assert.equal(buf.toString(), 'in-page-png-bytes');
+  assert.equal(attempts, 2);
+  assert.equal(stats.warnings, 1);
 });
