@@ -55,6 +55,19 @@ VOLATILE_NOISE_RE = re.compile(
     r"(既読\s*\d+\s*人?|未読\s*\d+\s*件?|\d+\s*件のコメント|閲覧数\s*\d+)"
 )
 
+OCR_BLOCK_RE = re.compile(
+    r"\[画像OCR\s*(?:\(conf:(\d+|N/A)\))?:\s*<ocr_text>.*?</ocr_text>\]",
+    re.DOTALL,
+)
+
+TIMELINE_HEADER_RE = re.compile(
+    r"^\s*(?:(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2}(?:\s+\d{1,2}:\d{2})?)\s*\([^)]*->[^)]*\)\s*"
+)
+
+TIMELINE_DATE_PREFIX_RE = re.compile(
+    r"^\s*((?:\d{4}[/-])?\d{1,2}[/-]\d{1,2}(?:\s+\d{1,2}:\d{2})?)"
+)
+
 
 def now_jst() -> dt.datetime:
     return dt.datetime.now(JST)
@@ -221,6 +234,48 @@ def prune_cache(cache: dict[str, Any], now: dt.datetime, ttl_days: int, max_item
     return {"schemaVersion": SCHEMA_VERSION, "entries": kept}
 
 
+def _extract_due_from_deadline(
+    sub: dict[str, Any],
+) -> tuple[str | None, str | None, str]:
+    due_date = sub.get("due_date") or sub.get("deadline_date")
+    due_time = sub.get("due_time") or sub.get("deadline_time")
+    deadline_raw = str(sub.get("deadline_text") or sub.get("deadline") or "").strip()
+    if not due_date and deadline_raw:
+        m = re.search(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})", deadline_raw)
+        if m:
+            due_date = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    if not due_time and deadline_raw:
+        tm = re.search(r"(\d{1,2}):(\d{2})", deadline_raw)
+        if tm:
+            due_time = f"{int(tm.group(1)):02d}:{int(tm.group(2)):02d}"
+    return (str(due_date) if due_date else None), (str(due_time) if due_time else None), deadline_raw
+
+
+def _parse_timeline_entry_str(entry: str) -> tuple[str, bool, int | None]:
+    text = entry.strip()
+    posted_at = ""
+    dm = TIMELINE_DATE_PREFIX_RE.match(text)
+    if dm:
+        posted_at = dm.group(1).replace("/", "-")
+
+    ocr_matches = list(OCR_BLOCK_RE.finditer(text))
+    if not ocr_matches:
+        return posted_at, False, None
+
+    ocr_conf: int | None = None
+    for m in ocr_matches:
+        conf_str = m.group(1)
+        if conf_str and conf_str.isdigit():
+            ocr_conf = int(conf_str)
+            break
+
+    without_ocr = OCR_BLOCK_RE.sub("", text).strip()
+    without_header = TIMELINE_HEADER_RE.sub("", without_ocr).strip()
+    substantial_body = re.sub(r"[\s:：・\-/()（）]+", "", without_header)
+    is_ocr_only = not bool(substantial_body)
+    return posted_at, is_ocr_only, ocr_conf
+
+
 def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     bypassed_assignments: list[dict[str, Any]] = []
     unstructured_items: list[dict[str, Any]] = []
@@ -228,6 +283,66 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
     # 1. ロイロノート
     loilo = raw.get("loilo", {})
     if isinstance(loilo, dict) and loilo.get("status", "ok") == "ok":
+        # 実仕様: フラット構造 (active_submissions / recent_timeline)
+        for sub in loilo.get("active_submissions") or []:
+            if not isinstance(sub, dict):
+                continue
+            subject = str(sub.get("course") or sub.get("subject") or "").strip()
+            title = str(sub.get("title") or "").strip()
+            if not title:
+                continue
+            due_date, due_time, deadline_raw = _extract_due_from_deadline(sub)
+            if due_date:
+                full_title = f"[ロイロ課題] {subject}: {title}" if subject else f"[ロイロ課題] {title}"
+                bypassed_assignments.append(
+                    {
+                        "source": "loilo_submission",
+                        "external_id": str(sub.get("external_id") or sub.get("id") or ""),
+                        "subject": subject,
+                        "title": full_title,
+                        "due_date": due_date,
+                        "due_time": due_time,
+                        "submitted": bool(sub.get("submitted", False)),
+                        "url": str(sub.get("url") or ""),
+                        "details": deadline_raw,
+                    }
+                )
+            else:
+                unstructured_items.append(
+                    {
+                        "source": "loilo_submission",
+                        "subject": subject,
+                        "posted_at": "",
+                        "external_id": str(sub.get("external_id") or sub.get("id") or ""),
+                        "url": str(sub.get("url") or ""),
+                        "is_ocr_only": False,
+                        "ocr_conf": None,
+                        "text": f"提出箱: {title} / 締切表記: {deadline_raw}",
+                    }
+                )
+
+        for course_tl in loilo.get("recent_timeline") or []:
+            if not isinstance(course_tl, dict):
+                continue
+            subject = str(course_tl.get("course") or course_tl.get("subject") or "").strip()
+            for entry in course_tl.get("entries") or []:
+                if not isinstance(entry, str) or not entry.strip():
+                    continue
+                posted_at, is_ocr_only, ocr_conf = _parse_timeline_entry_str(entry)
+                unstructured_items.append(
+                    {
+                        "source": "loilo_timeline",
+                        "subject": subject,
+                        "posted_at": posted_at,
+                        "external_id": "",
+                        "url": "",
+                        "is_ocr_only": is_ocr_only,
+                        "ocr_conf": ocr_conf,
+                        "text": entry.strip(),
+                    }
+                )
+
+        # 後方互換: courses 配列形式
         for course in loilo.get("courses") or []:
             if not isinstance(course, dict):
                 continue
@@ -240,30 +355,21 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                 title = str(sub.get("title") or "").strip()
                 if not title:
                     continue
-                due_date = sub.get("due_date") or sub.get("deadline_date")
-                due_time = sub.get("due_time") or sub.get("deadline_time")
-                deadline_raw = str(sub.get("deadline") or "").strip()
-                if not due_date and deadline_raw:
-                    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", deadline_raw)
-                    if m:
-                        due_date = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-                    tm = re.search(r"(\d{1,2}:\d{2})", deadline_raw)
-                    if tm and not due_time:
-                        due_time = tm.group(1)
+                due_date, due_time, deadline_raw = _extract_due_from_deadline(sub)
 
                 if due_date:
                     full_title = f"[ロイロ課題] {subject}: {title}" if subject else f"[ロイロ課題] {title}"
                     bypassed_assignments.append(
                         {
                             "source": "loilo_submission",
+                            "external_id": str(sub.get("external_id") or sub.get("id") or ""),
                             "subject": subject,
                             "title": full_title,
                             "due_date": due_date,
                             "due_time": due_time,
                             "submitted": bool(sub.get("submitted", False)),
-                            "external_id": str(sub.get("external_id") or sub.get("id") or ""),
                             "url": str(sub.get("url") or ""),
-                            "note": deadline_raw,
+                            "details": deadline_raw,
                         }
                     )
                 else:
@@ -329,6 +435,21 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                             "text": sec_items.strip(),
                         }
                     )
+                elif isinstance(sec_items, dict):
+                    text = str(sec_items.get("text") or "").strip()
+                    if text:
+                        unstructured_items.append(
+                            {
+                                "source": f"classi_{sec_name}",
+                                "subject": sec_name,
+                                "posted_at": "",
+                                "external_id": "",
+                                "url": str(sec_items.get("url") or ""),
+                                "is_ocr_only": False,
+                                "ocr_conf": None,
+                                "text": text,
+                            }
+                        )
                 elif isinstance(sec_items, list):
                     for idx, entry in enumerate(sec_items):
                         if isinstance(entry, str):
@@ -354,14 +475,14 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                                 bypassed_assignments.append(
                                     {
                                         "source": f"classi_{sec_name}",
+                                        "external_id": str(entry.get("external_id") or entry.get("id") or ""),
                                         "subject": sec_name,
                                         "title": f"[Classi] {title}",
                                         "due_date": str(due_date),
                                         "due_time": entry.get("due_time"),
                                         "submitted": bool(entry.get("submitted", False)),
-                                        "external_id": str(entry.get("external_id") or entry.get("id") or ""),
                                         "url": str(entry.get("url") or ""),
-                                        "note": body[:200],
+                                        "details": body[:200],
                                     }
                                 )
                                 continue
@@ -492,6 +613,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 "item_hash": item_hash,
                 "source": item["source"],
                 "subject": item["subject"],
+                "posted_at": item.get("posted_at", ""),
                 "external_id": item.get("external_id", ""),
                 "url": item.get("url", ""),
                 "is_ocr_only": item["is_ocr_only"],
@@ -501,12 +623,23 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     atomic_write_json(cache_path, cache)
 
     needs_ai = len(ai_items) > 0
-    meta = {
-        "generated_at": now.isoformat(),
-        "sources_status": {
-            "classi": (raw.get("classi") or {}).get("status", "unknown"),
-            "loilo": (raw.get("loilo") or {}).get("status", "unknown"),
+    classi_raw = raw.get("classi") if isinstance(raw.get("classi"), dict) else {}
+    loilo_raw = raw.get("loilo") if isinstance(raw.get("loilo"), dict) else {}
+    run_date = str(raw.get("run_date") or now.date().isoformat())
+    sources_obj = {
+        "classi": {
+            "status": str(classi_raw.get("status", "unknown")),
+            "detail": str(classi_raw.get("detail", "")),
         },
+        "loilo": {
+            "status": str(loilo_raw.get("status", "unknown")),
+            "detail": str(loilo_raw.get("detail", "")),
+        },
+    }
+    meta = {
+        "collected_at": now.isoformat(),
+        "run_date": run_date,
+        "sources": sources_obj,
         "metrics": {
             "items_total": len(bypassed_assignments) + len(unstructured_items),
             "items_bypassed": len(bypassed_assignments),
@@ -535,8 +668,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         ai_input_chars = len(json.dumps(ai_payload, ensure_ascii=False))
     else:
         collected = {
-            "generated_at": now.isoformat(),
-            "sources_status": meta["sources_status"],
+            "collected_at": now.isoformat(),
+            "run_date": run_date,
+            "sources": sources_obj,
             "assignments": bypassed_assignments + cached_assignments,
             "events": cached_events,
             "notices": cached_notices[:10],
@@ -615,22 +749,61 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     continue
                 processed_refs.add(ref_key)
 
-                def enrich(obj: dict[str, Any]) -> dict[str, Any]:
-                    enriched = dict(obj)
-                    title = normalize_subject(str(enriched.get("title") or "").strip(), aliases)
+                def _enrich_title(raw_title: Any) -> str:
+                    title = normalize_subject(str(raw_title or "").strip(), aliases)
                     if ref_meta.get("is_ocr_only") and title and not title.startswith("[OCR要確認]"):
                         title = f"[OCR要確認] {title}"
-                    enriched["title"] = title
-                    enriched["source"] = ref_meta["source"]
-                    if ref_meta.get("url"):
-                        enriched["url"] = ref_meta["url"]
-                    if ref_meta.get("external_id"):
-                        enriched["external_id"] = ref_meta["external_id"]
-                    return apply_period_time(enriched, period_times)
+                    return title
 
-                item_assignments = [enrich(a) for a in (res.get("assignments") or []) if isinstance(a, dict)]
-                item_events = [enrich(e) for e in (res.get("events") or []) if isinstance(e, dict)]
-                item_notices = [enrich(n) for n in (res.get("notices") or []) if isinstance(n, dict)]
+                def enrich_assignment(obj: dict[str, Any]) -> dict[str, Any]:
+                    details = str(obj.get("details") or obj.get("note") or obj.get("notes") or "").strip()
+                    return {
+                        "source": ref_meta["source"],
+                        "external_id": str(obj.get("external_id") or ref_meta.get("external_id") or ""),
+                        "subject": str(obj.get("subject") or ref_meta.get("subject") or ""),
+                        "title": _enrich_title(obj.get("title")),
+                        "due_date": obj.get("due_date"),
+                        "due_time": obj.get("due_time"),
+                        "submitted": bool(obj.get("submitted", False)),
+                        "url": str(obj.get("url") or ref_meta.get("url") or ""),
+                        "details": details,
+                    }
+
+                def enrich_event(obj: dict[str, Any]) -> dict[str, Any]:
+                    tmp = apply_period_time(dict(obj), period_times)
+                    details = str(tmp.get("details") or tmp.get("note") or tmp.get("notes") or "").strip()
+                    return {
+                        "source": ref_meta["source"],
+                        "external_id": str(tmp.get("external_id") or ref_meta.get("external_id") or ""),
+                        "category": str(tmp.get("category") or "学校情報"),
+                        "title": _enrich_title(tmp.get("title")),
+                        "date": tmp.get("date"),
+                        "end_date": tmp.get("end_date"),
+                        "start_time": tmp.get("start_time"),
+                        "end_time": tmp.get("end_time"),
+                        "url": str(tmp.get("url") or ref_meta.get("url") or ""),
+                        "details": details,
+                    }
+
+                def enrich_notice(obj: dict[str, Any]) -> dict[str, Any]:
+                    summary = str(obj.get("summary") or obj.get("note") or obj.get("details") or "").strip()
+                    posted_date = str(
+                        obj.get("posted_date")
+                        or ref_meta.get("posted_at")
+                        or meta.get("run_date")
+                        or now.date().isoformat()
+                    )
+                    return {
+                        "source": ref_meta["source"],
+                        "title": _enrich_title(obj.get("title")),
+                        "posted_date": posted_date,
+                        "summary": summary,
+                        "url": str(obj.get("url") or ref_meta.get("url") or ""),
+                    }
+
+                item_assignments = [enrich_assignment(a) for a in (res.get("assignments") or []) if isinstance(a, dict)]
+                item_events = [enrich_event(e) for e in (res.get("events") or []) if isinstance(e, dict)]
+                item_notices = [enrich_notice(n) for n in (res.get("notices") or []) if isinstance(n, dict)]
 
                 entries[ref_meta["item_hash"]] = {
                     "schemaVersion": SCHEMA_VERSION,
@@ -649,20 +822,24 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
     atomic_write_json(cache_path, cache)
 
+    run_date = str(meta.get("run_date") or now.date().isoformat())
     all_notices = (meta.get("cached_notices") or []) + new_notices
     if ai_partial_failure:
         all_notices.insert(
             0,
             {
-                "title": "AI解析一部保留（次回自動再試行）",
                 "source": "system",
-                "note": "提出箱・既処理キャッシュ・朝のまとめは正常同期済み",
+                "title": "AI解析一部保留（次回自動再試行）",
+                "posted_date": run_date,
+                "summary": "提出箱・既処理キャッシュ・朝のまとめは正常同期済み",
+                "url": "",
             },
         )
 
     collected = {
-        "generated_at": now.isoformat(),
-        "sources_status": meta.get("sources_status") or {},
+        "collected_at": now.isoformat(),
+        "run_date": run_date,
+        "sources": meta.get("sources") or {},
         "ai_partial_failure": ai_partial_failure,
         "assignments": (meta.get("bypassed_assignments") or [])
         + (meta.get("cached_assignments") or [])
