@@ -390,6 +390,91 @@ class TestPreProcessor(unittest.TestCase):
         cache_data = json.loads(cache.read_text(encoding="utf-8"))
         self.assertEqual(len(cache_data["entries"]), 0)
 
+    def test_subject_prefix_normalization_bypass_and_ai(self) -> None:
+        raw = self.root / "raw.json"
+        raw.write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-13",
+                    "classi": {"status": "ok", "detail": "ok", "sections": {}},
+                    "loilo": {
+                        "status": "ok",
+                        "detail": "ok",
+                        "active_submissions": [
+                            {
+                                "course": "論理・表現I",
+                                "title": "論理・表現I: プリント60",
+                                "deadline_text": "2026-12-13 21:30",
+                                "external_id": "sub_60",
+                                "url": "https://loilonote.app/sub/60",
+                                "submitted": False,
+                            },
+                            {
+                                "course": "現代の国語",
+                                "title": "現代の国語：現代の国語: 週末課題",
+                                "deadline_text": "2026-12-14 08:40",
+                                "external_id": "sub_jp",
+                                "url": "https://loilonote.app/sub/jp",
+                                "submitted": False,
+                            },
+                        ],
+                        "recent_timeline": [
+                            {
+                                "course": "現代の国語",
+                                "entries": [
+                                    "2026/12/13 10:00 (先生 -> 全体共有) [元テキスト: <card_text>読書レポートと小テストの連絡</card_text>]"
+                                ],
+                            }
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cache = self.root / "cache.json"
+        ai_in = self.root / "ai_in.json"
+        meta = self.root / "meta.json"
+        collected = self.root / "collected.json"
+        ai_out = self.root / "ai_out.json"
+
+        run_cli(
+            "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+            "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+            "--now", "2026-12-13T07:00:00+09:00",
+        )
+        ai_out.write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "ref_id": 1,
+                            "assignments": [
+                                {"title": "現代の国語: 読書レポート", "due_date": "2026-12-20", "due_time": None, "note": ""}
+                            ],
+                            "events": [
+                                {"title": "現代の国語: 現代の国語: 小テスト", "date": "2026-12-18", "note": ""}
+                            ],
+                            "notices": [],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        run_cli(
+            "merge", "--meta", str(meta), "--ai-output", str(ai_out), "--cache", str(cache),
+            "--config", str(self.config), "--out-collected", str(collected),
+            "--now", "2026-12-13T07:00:00+09:00",
+        )
+        col = json.loads(collected.read_text(encoding="utf-8"))
+        titles = [a["title"] for a in col["assignments"]]
+        self.assertIn("[ロイロ課題] 論理・表現I: プリント60", titles)
+        self.assertIn("[ロイロ課題] 現代の国語: 週末課題", titles)
+        ai_assn = next(a for a in col["assignments"] if a["due_date"] == "2026-12-20")
+        self.assertEqual(ai_assn["subject"], "現代の国語")
+        self.assertEqual(ai_assn["title"], "読書レポート")
+        self.assertEqual(col["events"][0]["title"], "現代の国語: 小テスト")
+
 
 if __name__ == "__main__":
     unittest.main()

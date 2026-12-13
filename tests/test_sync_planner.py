@@ -493,6 +493,110 @@ class TestSyncPlanner(unittest.TestCase):
         cmd_gcal = sync_planner._build_existing_events_cmd("primary", "2026-12-01T00:00:00+09:00", "2026-12-31T23:59:59+09:00", "gcalendar")
         self.assertIn("gcalendar readonly events --cal primary", cmd_gcal)
 
+    def test_external_id_priority_and_normalized_title_dedup(self) -> None:
+        existing = [
+            {
+                "id": "evt_ext_1",
+                "summary": "[ロイロ課題] 論理・表現I: プリント60",
+                "description": "取得元: ロイロノート\n\n[school-sync-id: loilo:assignment:sub-box-60]\n[school-sync-hash: oldhash00001]",
+                "start": {"dateTime": "2026-12-13T21:00:00+09:00"},
+                "end": {"dateTime": "2026-12-13T21:30:00+09:00"},
+                "colorId": "6",
+            },
+            {
+                "id": "evt_fuzzy_1",
+                "summary": "[ロイロ課題] 現代の国語: 週末課題 本編21",
+                "description": "取得元: ロイロノート\n\n[school-sync-id: loilo:assignment:abcdef123456]\n[school-sync-hash: oldhash00002]",
+                "start": {"date": "2026-12-14"},
+                "end": {"date": "2026-12-15"},
+                "colorId": "6",
+            },
+            {
+                "id": "evt_subj_math",
+                "summary": "[ロイロ課題] 数学I: プリント60",
+                "description": "取得元: ロイロノート\n\n[school-sync-id: loilo:assignment:111122223333]\n[school-sync-hash: oldhash00003]",
+                "start": {"date": "2026-12-15"},
+                "end": {"date": "2026-12-16"},
+                "colorId": "6",
+            },
+        ]
+        collected = {
+            "collected_at": "2026-12-13T07:00:00+09:00",
+            "run_date": "2026-12-13",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                # 1. external_id matches evt_ext_1 even with totally different title + doubled prefix
+                {
+                    "source": "loilo_submission",
+                    "external_id": "sub-box-60",
+                    "subject": "論理・表現I",
+                    "title": "[ロイロ課題] 論理・表現I: 論理・表現I: 60",
+                    "due_date": "2026-12-13",
+                    "due_time": "21:30",
+                    "submitted": False,
+                    "url": "",
+                    "details": "",
+                },
+                # 2. Duplicate external_id in same run with different title must NOT create a second event
+                {
+                    "source": "loilo_submission",
+                    "external_id": "sub-box-60",
+                    "subject": "論理・表現I",
+                    "title": "別表記タイトル60",
+                    "due_date": "2026-12-13",
+                    "due_time": "21:30",
+                    "submitted": False,
+                    "url": "",
+                    "details": "",
+                },
+                # 3. No external_id: subject prefix omitted + full-width space matches evt_fuzzy_1
+                {
+                    "source": "loilo",
+                    "external_id": "",
+                    "subject": "",
+                    "title": "週末課題　本編21",
+                    "due_date": "2026-12-14",
+                    "due_time": None,
+                    "submitted": False,
+                    "url": "",
+                    "details": "",
+                },
+                # 4. Different subject with same generic title on same day must NOT collide with evt_subj_math
+                {
+                    "source": "loilo",
+                    "external_id": "",
+                    "subject": "物理",
+                    "title": "プリント60",
+                    "due_date": "2026-12-15",
+                    "due_time": None,
+                    "submitted": False,
+                    "url": "",
+                    "details": "",
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+
+        plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG, backend="hatch_gws_cli")
+        non_summary = [a for a in plan["actions"] if not a["sync_id"].startswith("summary:")]
+
+        # evt_ext_1 updated with normalized summary (no double tag / no double subject), no duplicate created
+        ext_acts = [a for a in non_summary if a["sync_id"] == "loilo:assignment:sub-box-60"]
+        self.assertEqual(len(ext_acts), 1)
+        self.assertEqual(ext_acts[0]["action"], "update")
+        self.assertEqual(ext_acts[0]["summary"], "[ロイロ課題] 論理・表現I: 60")
+
+        # evt_fuzzy_1 matched via subject-prefix-absorbed normalized title + date
+        fuzzy_acts = [a for a in non_summary if a["sync_id"] == "loilo:assignment:abcdef123456"]
+        self.assertEqual(len(fuzzy_acts), 1)
+        self.assertEqual(fuzzy_acts[0]["action"], "update")
+
+        # 物理: プリント60 created separately (did not falsely merge into 数学I: プリント60)
+        phys_acts = [a for a in non_summary if "物理" in a["summary"]]
+        self.assertEqual(len(phys_acts), 1)
+        self.assertEqual(phys_acts[0]["action"], "create")
+
 
 if __name__ == "__main__":
     unittest.main()
