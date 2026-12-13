@@ -84,6 +84,12 @@ const OCR_MAX_IMAGE_BYTES = Math.max(
     ? Number(process.env.LOILO_OCR_MAX_BYTES)
     : 3 * 1024 * 1024
 );
+const OCR_MAX_TOTAL_BYTES = Math.max(
+  OCR_MAX_IMAGE_BYTES,
+  Number.isFinite(Number(process.env.LOILO_OCR_MAX_TOTAL_BYTES))
+    ? Number(process.env.LOILO_OCR_MAX_TOTAL_BYTES)
+    : 20 * 1024 * 1024
+);
 const OCR_MAX_TEXT_CHARS = 800;
 const OCR_CACHE_MAX_ENTRIES = 500;
 const OCR_CACHE_MAX_AGE_DAYS = 30;
@@ -442,6 +448,161 @@ async function fetchImageBufferWithRetry(requestCtx, url, { timeoutMs = 10000, r
     throw lastErr;
   }
   return null;
+}
+
+async function fetchImageBufferInPage(
+  page,
+  url,
+  { timeoutMs = 10000, retries = 1, maxBytes = OCR_MAX_IMAGE_BYTES, stats } = {}
+) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await page.evaluate(
+        async ({ targetUrl, timeout, limitBytes }) => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeout);
+          try {
+            const resp = await fetch(targetUrl, {
+              credentials: 'include',
+              signal: controller.signal,
+            });
+            if (!resp.ok) {
+              return { ok: false, status: resp.status };
+            }
+            const ab = await resp.arrayBuffer();
+            if (ab.byteLength === 0) {
+              return { ok: false, status: 200, empty: true };
+            }
+            if (ab.byteLength > limitBytes) {
+              return { ok: false, status: 200, oversized: true, byteLength: ab.byteLength };
+            }
+            const bytes = new Uint8Array(ab);
+            let binary = '';
+            const chunkSize = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunkSize) {
+              binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+            }
+            return { ok: true, status: resp.status, base64: btoa(binary) };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+        { targetUrl: url, timeout: timeoutMs, limitBytes: maxBytes }
+      );
+
+      if (res && res.oversized) {
+        return Buffer.alloc(res.byteLength);
+      }
+      if (res && res.ok && res.base64) {
+        return Buffer.from(res.base64, 'base64');
+      }
+      if (attempt < retries && res && res.status >= 500) {
+        if (stats) stats.warnings = (stats.warnings || 0) + 1;
+        await sleep(300);
+        continue;
+      }
+      return null;
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err && err.message ? err.message : err);
+      if (stats) {
+        stats.warnings = (stats.warnings || 0) + 1;
+        if (/EPIPE/i.test(msg)) {
+          stats.epipe_warnings = (stats.epipe_warnings || 0) + 1;
+        }
+      }
+      if (attempt < retries) {
+        await sleep(300);
+        continue;
+      }
+    }
+  }
+  if (lastErr) {
+    throw lastErr;
+  }
+  return null;
+}
+
+async function collectOcrCandidateBuffer({
+  jobMeta,
+  fetchBufferFn,
+  pendingJobs,
+  memoryBudget,
+  stats,
+  maxImageBytes = OCR_MAX_IMAGE_BYTES,
+  maxTotalBytes = OCR_MAX_TOTAL_BYTES,
+}) {
+  if (stats) stats.candidates = (stats.candidates || 0) + 1;
+  if (memoryBudget.usedBytes >= maxTotalBytes) {
+    if (stats) stats.skipped_memory_limit = (stats.skipped_memory_limit || 0) + 1;
+    return false;
+  }
+  try {
+    const buf = await fetchBufferFn();
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      if (stats) stats.failed = (stats.failed || 0) + 1;
+      return false;
+    }
+    if (buf.length > maxImageBytes) {
+      if (stats) stats.skipped_size = (stats.skipped_size || 0) + 1;
+      return false;
+    }
+    if (memoryBudget.usedBytes + buf.length > maxTotalBytes) {
+      if (stats) stats.skipped_memory_limit = (stats.skipped_memory_limit || 0) + 1;
+      return false;
+    }
+    memoryBudget.usedBytes += buf.length;
+    pendingJobs.push({ ...jobMeta, buffer: buf });
+    return true;
+  } catch {
+    if (stats) stats.failed = (stats.failed || 0) + 1;
+    return false;
+  }
+}
+
+async function processPendingOcrJobs({
+  pendingJobs,
+  cache,
+  stats,
+  maxImages = OCR_MAX_IMAGES_PER_RUN,
+  maxImageBytes = OCR_MAX_IMAGE_BYTES,
+  maxChars = OCR_MAX_TEXT_CHARS,
+  recognizeFn,
+}) {
+  const sortedJobs = sortOcrCandidatesNewestFirst(pendingJobs);
+  const entryOcrMap = new Map();
+  let cacheMutated = false;
+
+  for (const job of sortedJobs) {
+    const buf = job.buffer;
+    try {
+      const ocrRes = await ocrImageBufferWithCache({
+        buffer: buf,
+        cache,
+        stats,
+        maxImages,
+        maxBytes: maxImageBytes,
+        maxChars,
+        recognizeFn,
+      });
+      if (ocrRes.cacheMutated) cacheMutated = true;
+      if (ocrRes.text) {
+        const key = `${job.courseTlIndex}:${job.entryIdx}`;
+        if (!entryOcrMap.has(key)) entryOcrMap.set(key, []);
+        const list = entryOcrMap.get(key);
+        if (!list.some((x) => x.text === ocrRes.text)) {
+          list.push({ text: ocrRes.text, confidence: ocrRes.confidence });
+        }
+      }
+    } catch {
+      if (stats) stats.failed = (stats.failed || 0) + 1;
+    } finally {
+      job.buffer = null;
+    }
+  }
+
+  return { entryOcrMap, cacheMutated };
 }
 
 async function ocrImageBufferWithCache({
@@ -1064,6 +1225,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
       epipe_warnings: 0,
       skipped_limit: 0,
       skipped_size: 0,
+      skipped_memory_limit: 0,
     },
   };
 
@@ -1128,10 +1290,40 @@ async function fetchLoilo(page, context, creds, options = {}) {
   let ocrCacheMutated = false;
   const ocrRecognizer = OCR_ENABLED ? createLocalOcrRecognizer() : null;
   const pendingOcrJobs = [];
+  const ocrMemoryBudget = { usedBytes: 0 };
   let ocrOrderCounter = 0;
+
+  // ブラウザ実通信からサムネイル画像バイナリをメモリ上へ直接捕捉（追加ネットワーク通信・aborted回避）
+  const courseResponseBuffers = new Map();
+  let courseResponseBytes = 0;
+  const onImageResponse = async (res) => {
+    if (!OCR_ENABLED) return;
+    try {
+      if (res.status() !== 200) return;
+      const u = res.url();
+      if (!/^https?:\/\//.test(u) || !u.includes('loilonote')) return;
+      const ct = String(res.headers()['content-type'] || '').toLowerCase();
+      if (!ct.startsWith('image/')) return;
+      if (courseResponseBytes >= OCR_MAX_TOTAL_BYTES) return;
+      const buf = await res.body();
+      if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > OCR_MAX_IMAGE_BYTES) return;
+      if (courseResponseBytes + buf.length > OCR_MAX_TOTAL_BYTES) return;
+      if (!courseResponseBuffers.has(u)) {
+        courseResponseBuffers.set(u, buf);
+        courseResponseBytes += buf.length;
+      }
+    } catch {
+      // 応答捕捉失敗時はページ内 fetch フォールバックに任せる
+    }
+  };
+  if (OCR_ENABLED) {
+    page.on('response', onImageResponse);
+  }
 
   try {
     for (let i = 0; i < total; i++) {
+      courseResponseBuffers.clear();
+      courseResponseBytes = 0;
       const meta = courseList.items[i];
       const courseData = await page.evaluate(
         async ({ idx, courseSel, tabSel }) => {
@@ -1288,13 +1480,32 @@ async function fetchLoilo(page, context, creds, options = {}) {
           if (OCR_ENABLED && Array.isArray(card.thumbUrls) && card.thumbUrls.length > 0) {
             const tsMs = parseTimelineDateMs(card.dateText);
             for (const thumbUrl of card.thumbUrls) {
-              pendingOcrJobs.push({
-                courseTlIndex,
-                entryIdx,
-                dateText: card.dateText,
-                timestampMs: tsMs,
-                orderIndex: ocrOrderCounter++,
-                thumbUrl,
+              // 一次経路: ブラウザ実通信キャッシュ(page.on('response')) / フォールバック: ページ内fetch
+              await collectOcrCandidateBuffer({
+                jobMeta: {
+                  courseTlIndex,
+                  entryIdx,
+                  dateText: card.dateText,
+                  timestampMs: tsMs,
+                  orderIndex: ocrOrderCounter++,
+                },
+                fetchBufferFn: async () => {
+                  const captured = courseResponseBuffers.get(thumbUrl);
+                  if (Buffer.isBuffer(captured) && captured.length > 0) {
+                    return captured;
+                  }
+                  return fetchImageBufferInPage(page, thumbUrl, {
+                    timeoutMs: 10000,
+                    retries: 1,
+                    maxBytes: OCR_MAX_IMAGE_BYTES,
+                    stats: result.ocr_stats,
+                  });
+                },
+                pendingJobs: pendingOcrJobs,
+                memoryBudget: ocrMemoryBudget,
+                stats: result.ocr_stats,
+                maxImageBytes: OCR_MAX_IMAGE_BYTES,
+                maxTotalBytes: OCR_MAX_TOTAL_BYTES,
               });
             }
           }
@@ -1327,44 +1538,18 @@ async function fetchLoilo(page, context, creds, options = {}) {
       }
     }
 
-    // 全科目横断で投稿日時が新しい順（降順）にソートしてから上限付きで直列OCRを実行
+    // 全科目巡回完了後、保持済み候補を投稿日時の新しい順（降順）にソートして上限付きで直列OCRを実行
     if (OCR_ENABLED && ocrRecognizer && pendingOcrJobs.length > 0) {
-      const sortedJobs = sortOcrCandidatesNewestFirst(pendingOcrJobs);
-      const entryOcrMap = new Map();
-      for (const job of sortedJobs) {
-        result.ocr_stats.candidates += 1;
-        try {
-          const buf = await fetchImageBufferWithRetry(context.request, job.thumbUrl, {
-            timeoutMs: 10000,
-            retries: 1,
-            stats: result.ocr_stats,
-          });
-          if (!buf) {
-            result.ocr_stats.failed += 1;
-            continue;
-          }
-          const ocrRes = await ocrImageBufferWithCache({
-            buffer: buf,
-            cache: ocrCache,
-            stats: result.ocr_stats,
-            maxImages: OCR_MAX_IMAGES_PER_RUN,
-            maxBytes: OCR_MAX_IMAGE_BYTES,
-            maxChars: OCR_MAX_TEXT_CHARS,
-            recognizeFn: (b) => ocrRecognizer.recognize(b),
-          });
-          if (ocrRes.cacheMutated) ocrCacheMutated = true;
-          if (ocrRes.text) {
-            const key = `${job.courseTlIndex}:${job.entryIdx}`;
-            if (!entryOcrMap.has(key)) entryOcrMap.set(key, []);
-            const list = entryOcrMap.get(key);
-            if (!list.some((x) => x.text === ocrRes.text)) {
-              list.push({ text: ocrRes.text, confidence: ocrRes.confidence });
-            }
-          }
-        } catch {
-          result.ocr_stats.failed += 1;
-        }
-      }
+      const { entryOcrMap, cacheMutated } = await processPendingOcrJobs({
+        pendingJobs: pendingOcrJobs,
+        cache: ocrCache,
+        stats: result.ocr_stats,
+        maxImages: OCR_MAX_IMAGES_PER_RUN,
+        maxImageBytes: OCR_MAX_IMAGE_BYTES,
+        maxChars: OCR_MAX_TEXT_CHARS,
+        recognizeFn: (b) => ocrRecognizer.recognize(b),
+      });
+      if (cacheMutated) ocrCacheMutated = true;
 
       for (const [key, items] of entryOcrMap.entries()) {
         const [cIdxStr, eIdxStr] = key.split(':');
@@ -1376,6 +1561,15 @@ async function fetchLoilo(page, context, creds, options = {}) {
       }
     }
   } finally {
+    if (OCR_ENABLED && typeof page.off === 'function') {
+      page.off('response', onImageResponse);
+    }
+    courseResponseBuffers.clear();
+    courseResponseBytes = 0;
+    for (const job of pendingOcrJobs) {
+      job.buffer = null;
+    }
+    pendingOcrJobs.length = 0;
     if (ocrRecognizer) {
       await ocrRecognizer.close().catch(() => {});
     }
@@ -1986,8 +2180,12 @@ module.exports = {
   loadOcrCache,
   saveOcrCache,
   fetchImageBufferWithRetry,
+  fetchImageBufferInPage,
+  collectOcrCandidateBuffer,
+  processPendingOcrJobs,
   ocrImageBufferWithCache,
   OCR_CACHE_SCHEMA_VERSION,
+  OCR_MAX_TOTAL_BYTES,
   formatSchoolRawText,
   waitForPageCondition,
   navigateSettled,
