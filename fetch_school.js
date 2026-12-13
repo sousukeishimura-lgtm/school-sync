@@ -7,6 +7,7 @@ const https = require('node:https');
 const net = require('node:net');
 const path = require('node:path');
 const tls = require('node:tls');
+const zlib = require('node:zlib');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { chromium } = require('playwright');
 
@@ -246,15 +247,224 @@ function maskOcrPii(text) {
 
 function escapeOcrBoundaryTags(text) {
   if (!text) return '';
-  return String(text).replace(/<\s*(\/?)\s*ocr_text\s*>/gi, (_m, slash) =>
-    slash ? '&lt;/ocr_text&gt;' : '&lt;ocr_text&gt;'
-  );
+  return String(text)
+    .replace(/<\s*(\/?)\s*ocr_text\s*>/gi, (_m, slash) =>
+      slash ? '&lt;/ocr_text&gt;' : '&lt;ocr_text&gt;'
+    )
+    .replace(/<\s*(\/?)\s*card_text\s*>/gi, (_m, slash) =>
+      slash ? '&lt;/card_text&gt;' : '&lt;card_text&gt;'
+    );
 }
 
 function formatOcrBlock(text, confidence) {
   const confStr =
     typeof confidence === 'number' && Number.isFinite(confidence) ? String(Math.round(confidence)) : 'N/A';
   return `[画像OCR (conf:${confStr}): <ocr_text>${text}</ocr_text>]`;
+}
+
+function formatCardTextBlock(text, kind = 'text') {
+  const label = kind === 'pdf' ? '元テキスト(PDF)' : '元テキスト';
+  return `[${label}: <card_text>${text}</card_text>]`;
+}
+
+function cleanCardText(raw, maxChars = OCR_MAX_TEXT_CHARS) {
+  if (!raw) return '';
+  const txt = String(raw)
+    .replace(/\r/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ');
+  const lines = txt
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter((l) => l.length > 0);
+  let joined = lines.join(' / ').replace(/\s{2,}/g, ' ').trim();
+  if (joined.replace(/[^A-Za-z0-9\u3040-\u30FF\u4E00-\u9FFF]/g, '').length < 2) {
+    return '';
+  }
+  joined = escapeOcrBoundaryTags(maskOcrPii(joined));
+  if (joined.length > maxChars) {
+    const suffix = '…(省略)';
+    if (maxChars > suffix.length) {
+      return joined.slice(0, maxChars - suffix.length) + suffix;
+    }
+    return joined.slice(0, maxChars);
+  }
+  return joined;
+}
+
+function parseZipEntriesInMemory(buf) {
+  const entries = [];
+  if (!Buffer.isBuffer(buf) || buf.length < 22) return entries;
+  let eocd = -1;
+  const minPos = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd === -1) return entries;
+  const cdCount = buf.readUInt16LE(eocd + 10);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  let pos = cdOffset;
+  for (let idx = 0; idx < cdCount && pos + 46 <= buf.length; idx++) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOffset = buf.readUInt32LE(pos + 42);
+    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) continue;
+    const lNameLen = buf.readUInt16LE(localOffset + 26);
+    const lExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    if (dataStart + compSize > buf.length) continue;
+    const compData = buf.subarray(dataStart, dataStart + compSize);
+    let data = null;
+    try {
+      if (method === 0) data = compData;
+      else if (method === 8) data = zlib.inflateRawSync(compData);
+    } catch {
+      data = null;
+    }
+    entries.push({ name, data });
+  }
+  return entries;
+}
+
+function extractDirectDataFromLnfragmentJson(parsed) {
+  const texts = [];
+  const pdfRemoteIds = [];
+  const seenText = new Set();
+  const seenPdf = new Set();
+
+  if (!parsed || typeof parsed !== 'object') {
+    return { rawText: '', pdfRemoteIds };
+  }
+
+  const frames = [];
+  if (Array.isArray(parsed.entire_body && parsed.entire_body.data && parsed.entire_body.data.frames)) {
+    frames.push(...parsed.entire_body.data.frames);
+  }
+  if (Array.isArray(parsed.frames)) {
+    frames.push(...parsed.frames);
+  }
+
+  const pushText = (val) => {
+    const s = String(val || '').trim();
+    if (!s || seenText.has(s)) return;
+    seenText.add(s);
+    texts.push(s);
+  };
+
+  for (const frame of frames) {
+    if (!frame || typeof frame !== 'object') continue;
+    if (frame.gadgets && frame.gadgets.title && typeof frame.gadgets.title.text === 'string') {
+      pushText(frame.gadgets.title.text);
+    }
+    if (frame.content && typeof frame.content.title === 'string') {
+      pushText(frame.content.title);
+    }
+    if (
+      frame.type === 'pdf' &&
+      frame.content &&
+      frame.content.asset &&
+      String(frame.content.asset.extension || '').toLowerCase() === '.pdf' &&
+      frame.content.asset.remote_id
+    ) {
+      const rid = String(frame.content.asset.remote_id).trim();
+      if (rid && !seenPdf.has(rid) && pdfRemoteIds.length < 3) {
+        seenPdf.add(rid);
+        pdfRemoteIds.push(rid);
+      }
+    }
+  }
+
+  return {
+    rawText: texts.join('\n'),
+    pdfRemoteIds,
+  };
+}
+
+function extractDirectTextFromLnfragmentBuffer(zipBuf) {
+  const entries = parseZipEntriesInMemory(zipBuf);
+  const bodyEnt = entries.find((e) => e.name === 'body' && Buffer.isBuffer(e.data));
+  if (!bodyEnt) return { rawText: '', pdfRemoteIds: [] };
+  try {
+    const parsed = JSON.parse(bodyEnt.data.toString('utf8'));
+    return extractDirectDataFromLnfragmentJson(parsed);
+  } catch {
+    return { rawText: '', pdfRemoteIds: [] };
+  }
+}
+
+async function extractPdfTextFromBuffer(
+  buf,
+  { maxChars = OCR_MAX_TEXT_CHARS, maxBytes = OCR_MAX_IMAGE_BYTES } = {}
+) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > maxBytes) {
+    return '';
+  }
+  if (!buf.subarray(0, 5).toString('latin1').startsWith('%PDF-')) {
+    return '';
+  }
+  try {
+    const { extractText } = await import('unpdf');
+    const result = await extractText(new Uint8Array(buf), { mergePages: true });
+    const raw =
+      typeof result === 'string'
+        ? result
+        : Array.isArray(result && result.text)
+          ? result.text.join('\n')
+          : String((result && result.text) || '');
+    return cleanCardText(raw, maxChars);
+  } catch {
+    return '';
+  }
+}
+
+async function extractDirectCardContent({
+  fetchLnfragmentFn,
+  fetchPdfFn,
+  extractPdfFn = extractPdfTextFromBuffer,
+  maxBytes = OCR_MAX_IMAGE_BYTES,
+  maxChars = OCR_MAX_TEXT_CHARS,
+}) {
+  try {
+    const zipBuf = await fetchLnfragmentFn();
+    if (!Buffer.isBuffer(zipBuf) || zipBuf.length === 0 || zipBuf.length > maxBytes) {
+      return { directText: '', pdfText: '' };
+    }
+    const { rawText, pdfRemoteIds } = extractDirectTextFromLnfragmentBuffer(zipBuf);
+    const directText = cleanCardText(rawText, maxChars);
+
+    let pdfText = '';
+    if (Array.isArray(pdfRemoteIds) && pdfRemoteIds.length > 0 && typeof fetchPdfFn === 'function') {
+      const pdfParts = [];
+      for (const rid of pdfRemoteIds.slice(0, 2)) {
+        try {
+          const pdfBuf = await fetchPdfFn(rid);
+          if (!Buffer.isBuffer(pdfBuf) || pdfBuf.length === 0 || pdfBuf.length > maxBytes) {
+            continue;
+          }
+          const extracted = await extractPdfFn(pdfBuf, { maxChars, maxBytes });
+          if (extracted && !pdfParts.includes(extracted)) {
+            pdfParts.push(extracted);
+          }
+        } catch {
+          // PDF取得・抽出失敗は非致命（OCRフォールバックへ委ねる）
+        }
+      }
+      if (pdfParts.length > 0) {
+        pdfText = cleanCardText(pdfParts.join(' / '), maxChars);
+      }
+    }
+    return { directText, pdfText };
+  } catch {
+    return { directText: '', pdfText: '' };
+  }
 }
 
 function cleanOcrText(raw, maxChars = OCR_MAX_TEXT_CHARS) {
@@ -561,6 +771,59 @@ async function collectOcrCandidateBuffer({
   }
 }
 
+async function fetchBufferInPageOmitCredentials(
+  page,
+  url,
+  { timeoutMs = 10000, retries = 1, maxBytes = OCR_MAX_IMAGE_BYTES } = {}
+) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await page.evaluate(
+        async ({ targetUrl, timeout, limitBytes }) => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeout);
+          try {
+            const resp = await fetch(targetUrl, {
+              credentials: 'omit',
+              signal: controller.signal,
+            });
+            if (!resp.ok) return { ok: false, status: resp.status };
+            const ab = await resp.arrayBuffer();
+            if (ab.byteLength === 0 || ab.byteLength > limitBytes) {
+              return { ok: false, status: resp.status, sizeSkip: true };
+            }
+            const bytes = new Uint8Array(ab);
+            let binary = '';
+            const chunkSize = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunkSize) {
+              binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+            }
+            return { ok: true, status: resp.status, base64: btoa(binary) };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+        { targetUrl: url, timeout: timeoutMs, limitBytes: maxBytes }
+      );
+      if (res && res.ok && res.base64) {
+        return Buffer.from(res.base64, 'base64');
+      }
+      if (attempt < retries && res && res.status >= 500) {
+        await sleep(300);
+        continue;
+      }
+      return null;
+    } catch {
+      if (attempt < retries) {
+        await sleep(300);
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
 async function processPendingOcrJobs({
   pendingJobs,
   cache,
@@ -573,6 +836,8 @@ async function processPendingOcrJobs({
   const sortedJobs = sortOcrCandidatesNewestFirst(pendingJobs);
   const entryOcrMap = new Map();
   let cacheMutated = false;
+  let confSum = 0;
+  let confCount = 0;
 
   for (const job of sortedJobs) {
     const buf = job.buffer;
@@ -587,6 +852,10 @@ async function processPendingOcrJobs({
         recognizeFn,
       });
       if (ocrRes.cacheMutated) cacheMutated = true;
+      if (typeof ocrRes.confidence === 'number' && Number.isFinite(ocrRes.confidence)) {
+        confSum += ocrRes.confidence;
+        confCount += 1;
+      }
       if (ocrRes.text) {
         const key = `${job.courseTlIndex}:${job.entryIdx}`;
         if (!entryOcrMap.has(key)) entryOcrMap.set(key, []);
@@ -600,6 +869,10 @@ async function processPendingOcrJobs({
     } finally {
       job.buffer = null;
     }
+  }
+
+  if (stats) {
+    stats.avg_confidence = confCount > 0 ? Math.round((confSum / confCount) * 10) / 10 : null;
   }
 
   return { entryOcrMap, cacheMutated };
@@ -1216,10 +1489,14 @@ async function fetchLoilo(page, context, creds, options = {}) {
     ocr_stats: {
       enabled: OCR_ENABLED,
       candidates: 0,
+      direct_text: 0,
+      direct_pdf: 0,
+      ocr_fallback: 0,
       processed: 0,
       cache_hits: 0,
       empty_results: 0,
       extracted: 0,
+      avg_confidence: null,
       failed: 0,
       warnings: 0,
       epipe_warnings: 0,
@@ -1228,6 +1505,38 @@ async function fetchLoilo(page, context, creds, options = {}) {
       skipped_memory_limit: 0,
     },
   };
+
+  // ロイロ API 認証トークンとタイムライン JSON をメモリ上のみで捕捉（ログ・ファイル出力禁止）
+  let loiloAuthToken = '';
+  const courseTimelineEntriesMap = new Map();
+  const onLoiloApiRequest = (req) => {
+    try {
+      if (loiloAuthToken) return;
+      const u = req.url();
+      if (/n\.loilo\.tv\/api\//.test(u) && /auth_token=/.test(u)) {
+        const tok = new URL(u).searchParams.get('auth_token');
+        if (tok) loiloAuthToken = tok;
+      }
+    } catch {
+      // ignore URL parse error
+    }
+  };
+  const onLoiloApiResponse = async (res) => {
+    try {
+      const u = res.url();
+      const m = u.match(/\/api\/courses\/(\d+)\/timeline_entries/);
+      if (m && res.status() === 200) {
+        const d = await res.json().catch(() => null);
+        if (d && Array.isArray(d.entries)) {
+          courseTimelineEntriesMap.set(m[1], d.entries);
+        }
+      }
+    } catch {
+      // ignore non-JSON or transient capture errors
+    }
+  };
+  page.on('request', onLoiloApiRequest);
+  page.on('response', onLoiloApiResponse);
 
   const auth = await loginLoiloIfNeeded(page, context, creds, {
     interactiveLogin: Boolean(options.interactiveLogin),
@@ -1466,7 +1775,17 @@ async function fetchLoilo(page, context, creds, options = {}) {
 
       const courseTlIndex = result.recent_timeline.length;
       if (recentCards.length > 0) {
-        for (const card of recentCards) {
+        const apiEntries = (courseTimelineEntriesMap.get(String(courseData.courseId || '')) || []).filter(
+          (e) => {
+            const ms = Date.parse(e && e.timestamp ? e.timestamp : '');
+            if (!Number.isFinite(ms)) return false;
+            const diffDays = (Date.now() - ms) / 86400000;
+            return diffDays >= -1 && diffDays <= 10;
+          }
+        );
+
+        for (let cardPos = 0; cardPos < recentCards.length; cardPos++) {
+          const card = recentCards[cardPos];
           const descLines = String(card.desc || '')
             .split('\n')
             .map((l) => l.trim())
@@ -1475,9 +1794,59 @@ async function fetchLoilo(page, context, creds, options = {}) {
           const sender = card.displayName || descLines[0] || '';
           const target = isGroup ? '全体共有' : descLines[descLines.length - 1] || '';
           const entryIdx = recentLines.length;
-          recentLines.push(`${card.dateText} (${sender} -> ${target})`);
+          let entryLine = `${card.dateText} (${sender} -> ${target})`;
 
-          if (OCR_ENABLED && Array.isArray(card.thumbUrls) && card.thumbUrls.length > 0) {
+          // Phase 3 (分岐A): まず .lnfragment JSON 元テキスト・PDFテキスト層の直抜きを試行
+          let gotDirectContent = false;
+          const apiEntry = apiEntries[cardPos];
+          const docId = apiEntry && apiEntry.share && apiEntry.share.document && apiEntry.share.document.id;
+          if (OCR_ENABLED && docId && loiloAuthToken) {
+            const directRes = await extractDirectCardContent({
+              fetchLnfragmentFn: () =>
+                fetchBufferInPageOmitCredentials(
+                  page,
+                  `https://n.loilo.tv/api/documents/${docId}?auth_token=${encodeURIComponent(loiloAuthToken)}`,
+                  { timeoutMs: 10000, retries: 1, maxBytes: OCR_MAX_IMAGE_BYTES }
+                ),
+              fetchPdfFn: async (rid) => {
+                for (const ep of [
+                  `https://n.loilo.tv/api/generic_files/${rid}?auth_token=${encodeURIComponent(loiloAuthToken)}`,
+                  `https://n.loilo.tv/api/documents/${rid}?auth_token=${encodeURIComponent(loiloAuthToken)}`,
+                ]) {
+                  const b = await fetchBufferInPageOmitCredentials(page, ep, {
+                    timeoutMs: 10000,
+                    retries: 0,
+                    maxBytes: OCR_MAX_IMAGE_BYTES,
+                  });
+                  if (b) return b;
+                }
+                return null;
+              },
+              maxBytes: OCR_MAX_IMAGE_BYTES,
+              maxChars: OCR_MAX_TEXT_CHARS,
+            });
+            const directBlocks = [];
+            if (directRes.directText) {
+              result.ocr_stats.direct_text += 1;
+              directBlocks.push(formatCardTextBlock(directRes.directText, 'text'));
+            }
+            if (directRes.pdfText) {
+              result.ocr_stats.direct_pdf += 1;
+              directBlocks.push(formatCardTextBlock(directRes.pdfText, 'pdf'));
+            }
+            if (directBlocks.length > 0) {
+              gotDirectContent = true;
+              result.ocr_stats.candidates += 1;
+              result.ocr_stats.extracted += 1;
+              entryLine += ` ${directBlocks.join(' ')}`;
+            }
+          }
+
+          recentLines.push(entryLine);
+
+          // 元テキストが取得できなかった画像・写真カードのみローカル OCR へフォールバック
+          if (!gotDirectContent && OCR_ENABLED && Array.isArray(card.thumbUrls) && card.thumbUrls.length > 0) {
+            result.ocr_stats.ocr_fallback += 1;
             const tsMs = parseTimelineDateMs(card.dateText);
             for (const thumbUrl of card.thumbUrls) {
               // 一次経路: ブラウザ実通信キャッシュ(page.on('response')) / フォールバック: ページ内fetch
@@ -1561,9 +1930,15 @@ async function fetchLoilo(page, context, creds, options = {}) {
       }
     }
   } finally {
-    if (OCR_ENABLED && typeof page.off === 'function') {
-      page.off('response', onImageResponse);
+    if (typeof page.off === 'function') {
+      page.off('request', onLoiloApiRequest);
+      page.off('response', onLoiloApiResponse);
+      if (OCR_ENABLED) {
+        page.off('response', onImageResponse);
+      }
     }
+    loiloAuthToken = '';
+    courseTimelineEntriesMap.clear();
     courseResponseBuffers.clear();
     courseResponseBytes = 0;
     for (const job of pendingOcrJobs) {
@@ -2175,6 +2550,13 @@ module.exports = {
   maskOcrPii,
   escapeOcrBoundaryTags,
   formatOcrBlock,
+  formatCardTextBlock,
+  cleanCardText,
+  parseZipEntriesInMemory,
+  extractDirectDataFromLnfragmentJson,
+  extractDirectTextFromLnfragmentBuffer,
+  extractPdfTextFromBuffer,
+  extractDirectCardContent,
   cleanOcrText,
   pruneOcrCache,
   loadOcrCache,
