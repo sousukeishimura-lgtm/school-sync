@@ -192,6 +192,31 @@ def normalize_subject(title: str, aliases: dict[str, str]) -> str:
     return out
 
 
+def strip_subject_prefix(title: str, subject: str) -> str:
+    out = (title or "").strip()
+    subj = (subject or "").strip()
+    if not out or not subj:
+        return out
+    escaped = re.escape(subj)
+    pattern = re.compile(rf"^{escaped}\s*(?:[:：/／\-－—]\s*|\s+)")
+    while True:
+        nxt = pattern.sub("", out, count=1).strip()
+        if not nxt or nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def collapse_duplicate_subject_prefix(title: str, subject: str) -> str:
+    out = (title or "").strip()
+    subj = (subject or "").strip()
+    if not out or not subj:
+        return out
+    escaped = re.escape(subj)
+    dup_pattern = re.compile(rf"^({escaped}\s*[:：/／\-－—]\s*)(?:{escaped}\s*[:：/／\-－—]\s*)+")
+    return dup_pattern.sub(r"\1", out, count=1).strip()
+
+
 def apply_period_time(item: dict[str, Any], period_times: dict[str, tuple[str, str]]) -> dict[str, Any]:
     period = item.get("period")
     if period is None:
@@ -293,7 +318,9 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                 continue
             due_date, due_time, deadline_raw = _extract_due_from_deadline(sub)
             if due_date:
-                full_title = f"[ロイロ課題] {subject}: {title}" if subject else f"[ロイロ課題] {title}"
+                clean_title = re.sub(r"^\[ロイロ課題\]\s*", "", title).strip()
+                clean_title = strip_subject_prefix(clean_title, subject)
+                full_title = f"[ロイロ課題] {subject}: {clean_title}" if subject else f"[ロイロ課題] {clean_title}"
                 bypassed_assignments.append(
                     {
                         "source": "loilo_submission",
@@ -749,19 +776,25 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     continue
                 processed_refs.add(ref_key)
 
-                def _enrich_title(raw_title: Any) -> str:
+                def _enrich_title(raw_title: Any, *, subject: str = "", strip_subject: bool = False) -> str:
                     title = normalize_subject(str(raw_title or "").strip(), aliases)
+                    if strip_subject:
+                        title = re.sub(r"^\[(?:ロイロ課題|Classi課題|Classi)\]\s*", "", title).strip()
+                        title = strip_subject_prefix(title, subject)
+                    elif subject:
+                        title = collapse_duplicate_subject_prefix(title, subject)
                     if ref_meta.get("is_ocr_only") and title and not title.startswith("[OCR要確認]"):
                         title = f"[OCR要確認] {title}"
                     return title
 
                 def enrich_assignment(obj: dict[str, Any]) -> dict[str, Any]:
                     details = str(obj.get("details") or obj.get("note") or obj.get("notes") or "").strip()
+                    subject = normalize_subject(str(obj.get("subject") or ref_meta.get("subject") or "").strip(), aliases)
                     return {
                         "source": ref_meta["source"],
                         "external_id": str(obj.get("external_id") or ref_meta.get("external_id") or ""),
-                        "subject": str(obj.get("subject") or ref_meta.get("subject") or ""),
-                        "title": _enrich_title(obj.get("title")),
+                        "subject": subject,
+                        "title": _enrich_title(obj.get("title"), subject=subject, strip_subject=True),
                         "due_date": obj.get("due_date"),
                         "due_time": obj.get("due_time"),
                         "submitted": bool(obj.get("submitted", False)),
@@ -772,11 +805,12 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 def enrich_event(obj: dict[str, Any]) -> dict[str, Any]:
                     tmp = apply_period_time(dict(obj), period_times)
                     details = str(tmp.get("details") or tmp.get("note") or tmp.get("notes") or "").strip()
+                    subject = normalize_subject(str(ref_meta.get("subject") or "").strip(), aliases)
                     return {
                         "source": ref_meta["source"],
                         "external_id": str(tmp.get("external_id") or ref_meta.get("external_id") or ""),
                         "category": str(tmp.get("category") or "学校情報"),
-                        "title": _enrich_title(tmp.get("title")),
+                        "title": _enrich_title(tmp.get("title"), subject=subject, strip_subject=False),
                         "date": tmp.get("date"),
                         "end_date": tmp.get("end_date"),
                         "start_time": tmp.get("start_time"),
@@ -787,6 +821,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
                 def enrich_notice(obj: dict[str, Any]) -> dict[str, Any]:
                     summary = str(obj.get("summary") or obj.get("note") or obj.get("details") or "").strip()
+                    subject = normalize_subject(str(ref_meta.get("subject") or "").strip(), aliases)
                     posted_date = str(
                         obj.get("posted_date")
                         or ref_meta.get("posted_at")
@@ -795,7 +830,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     )
                     return {
                         "source": ref_meta["source"],
-                        "title": _enrich_title(obj.get("title")),
+                        "title": _enrich_title(obj.get("title"), subject=subject, strip_subject=False),
                         "posted_date": posted_date,
                         "summary": summary,
                         "url": str(obj.get("url") or ref_meta.get("url") or ""),

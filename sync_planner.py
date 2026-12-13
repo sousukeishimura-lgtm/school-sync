@@ -33,7 +33,9 @@ SYNC_HASH_RE = re.compile(r"^\[school-sync-hash:\s*([^\]]+)\]\s*$", re.MULTILINE
 TIME_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 DATE_YYYYMMDD_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 TITLE_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
+KNOWN_TAG_RE = re.compile(r"\[(?:提出済|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)\]\s*", re.IGNORECASE)
 FUZZY_NOISE_RE = re.compile(r"[\s\-_/・、。,.!！?？:：;；()（）「」『』【】\[\]の]+")
+HEX_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
 
 VOLATILE_QUERY_KEYS = {
     "token",
@@ -132,14 +134,63 @@ def _norm_text(value: Optional[str]) -> str:
     return re.sub(r"\s+", " ", nfkc.strip())
 
 
-def _normalize_for_fuzzy(title: Optional[str]) -> str:
+def _split_subject_and_body_for_fuzzy(title: Optional[str]) -> Tuple[str, str, str]:
     text = _norm_text(title).lower()
     while True:
         stripped = TITLE_PREFIX_RE.sub("", text, count=1)
         if stripped == text:
             break
         text = stripped.strip()
-    return FUZZY_NOISE_RE.sub("", text)
+    text = KNOWN_TAG_RE.sub("", text).strip()
+    parts = [p.strip() for p in re.split(r"[:：]", text) if p.strip()]
+    if len(parts) >= 2:
+        dedup_parts: List[str] = []
+        for p in parts:
+            if not dedup_parts or FUZZY_NOISE_RE.sub("", p) != FUZZY_NOISE_RE.sub("", dedup_parts[-1]):
+                dedup_parts.append(p)
+        if len(dedup_parts) >= 2:
+            subj = FUZZY_NOISE_RE.sub("", dedup_parts[0])
+            body = FUZZY_NOISE_RE.sub("", "".join(dedup_parts[1:]))
+            return subj + body, subj, body
+        full = FUZZY_NOISE_RE.sub("", dedup_parts[0])
+        return full, "", full
+    full = FUZZY_NOISE_RE.sub("", text)
+    return full, "", full
+
+
+def _normalize_for_fuzzy(title: Optional[str]) -> str:
+    full, _, _ = _split_subject_and_body_for_fuzzy(title)
+    return full
+
+
+def _strip_redundant_assignment_prefix(title: str, subject: str) -> str:
+    out = _norm_text(title)
+    out = re.sub(r"^(?:\[(?:提出済|Classi課題|ロイロ課題|学校課題|Classi)\]\s*)+", "", out).strip()
+    subj = _norm_text(subject)
+    if out and subj:
+        escaped = re.escape(subj)
+        pattern = re.compile(rf"^{escaped}\s*(?:[:：/／\-－—]\s*|\s+)")
+        while True:
+            nxt = pattern.sub("", out, count=1).strip()
+            if not nxt or nxt == out:
+                break
+            out = nxt
+    return out or _norm_text(title)
+
+
+def _extract_external_id_from_existing(ev: Dict[str, Any], sync_id: str) -> str:
+    raw_ext = _norm_text(ev.get("external_id"))
+    if raw_ext:
+        return _slug_id(raw_ext)
+    parts = sync_id.split(":", 2)
+    if len(parts) == 3:
+        kind = parts[1]
+        tail = parts[2]
+        if kind == "event" and len(tail) > 11 and DATE_YYYYMMDD_RE.match(tail[-10:]) and tail[-11] == ":":
+            tail = tail[:-11]
+        if tail and not tail.startswith("url-") and not HEX_HASH_RE.match(tail):
+            return tail
+    return ""
 
 
 def _slug_id(value: str) -> str:
@@ -303,6 +354,7 @@ def _make_desired_event(
     source: str = "school",
     kind: str = "event",
     target_date: Optional[str] = None,
+    external_id: str = "",
 ) -> Dict[str, Any]:
     clean_lines = [line.rstrip() for line in body_lines if line is not None]
     base_body = "\n".join(clean_lines).strip()
@@ -323,6 +375,7 @@ def _make_desired_event(
         "source": source,
         "kind": kind,
         "target_date": target_date,
+        "external_id": external_id,
         "_body_lines": clean_lines,
     }
 
@@ -340,6 +393,7 @@ def _rebind_sync_id(ev: Dict[str, Any], new_sync_id: str, *, has_stable_id: bool
         source=ev["source"],
         kind=ev["kind"],
         target_date=ev["target_date"],
+        external_id=ev.get("external_id", ""),
     )
 
 
@@ -373,7 +427,9 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
             "summary": ev.get("summary") or "",
             "color_id": str(ev.get("colorId") or ""),
             "has_color_id": "colorId" in ev,
+            "external_id": _extract_external_id_from_existing(ev, sync_id),
             "fuzzy_title": _normalize_for_fuzzy(ev.get("summary")),
+            "fuzzy_parts": _split_subject_and_body_for_fuzzy(ev.get("summary")),
             "_extra_entries": [],
         }
         if sync_id in indexed:
@@ -406,6 +462,30 @@ def _existing_matches_desired(cur: Dict[str, Any], ev: Dict[str, Any]) -> bool:
     return cur.get("start") == ev.get("start") and cur.get("end") == ev.get("end")
 
 
+def _find_external_id_existing_match(
+    desired_ev: Dict[str, Any],
+    existing_map: Dict[str, Dict[str, Any]],
+    claimed_sync_ids: set[str],
+) -> Optional[str]:
+    """Match an item by external_id first, independent of title variations."""
+    ext_id = desired_ev.get("external_id") or ""
+    if not ext_id:
+        return None
+    fallback_sid: Optional[str] = None
+    for sid, ex in existing_map.items():
+        if sid in claimed_sync_ids:
+            continue
+        if ex.get("kind") != desired_ev.get("kind"):
+            continue
+        if ex.get("external_id") != ext_id:
+            continue
+        if ex.get("source") == desired_ev.get("source"):
+            return sid
+        if fallback_sid is None:
+            fallback_sid = sid
+    return fallback_sid
+
+
 def _claim_desired_event(
     *,
     ev_obj: Dict[str, Any],
@@ -414,14 +494,21 @@ def _claim_desired_event(
     existing_index: Dict[str, Dict[str, Any]],
     claimed_sync_ids: set[str],
     claimed_signatures: set[Tuple[str, str, str]],
+    claimed_external_ids: set[Tuple[str, str]],
     fuzzy_threshold: float,
     desired: List[Dict[str, Any]],
 ) -> None:
-    """Deduplicate identical items and disambiguate colliding container sync_ids."""
+    """Deduplicate identical items (external_id first) and disambiguate colliding container sync_ids."""
+    ext_id = ev_obj.get("external_id") or ""
+    ext_key = (ev_obj["kind"], ext_id) if ext_id else None
+    if ext_key and ext_key in claimed_external_ids:
+        return
     if signature in claimed_signatures:
         return
     if ev_obj["sync_id"] not in existing_index:
-        matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
+        matched_sid = _find_external_id_existing_match(ev_obj, existing_index, claimed_sync_ids)
+        if not matched_sid:
+            matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
         if matched_sid:
             ev_obj = _rebind_sync_id(ev_obj, matched_sid)
     if ev_obj["sync_id"] in claimed_sync_ids:
@@ -432,9 +519,21 @@ def _claim_desired_event(
                 ev_obj = _rebind_sync_id(ev_obj, matched_sid)
         if ev_obj["sync_id"] in claimed_sync_ids:
             return
+    if ext_key:
+        claimed_external_ids.add(ext_key)
     claimed_signatures.add(signature)
     claimed_sync_ids.add(ev_obj["sync_id"])
     desired.append(ev_obj)
+
+
+def _fuzzy_pair_score(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if min(len(a), len(b)) >= 4 and (a in b or b in a):
+        return 0.92
+    return difflib.SequenceMatcher(None, a, b).ratio()
 
 
 def _find_fuzzy_existing_match(
@@ -444,7 +543,7 @@ def _find_fuzzy_existing_match(
     threshold: float,
 ) -> Optional[str]:
     """Match an ID-less desired item against existing managed events on the same date (+/-1d for assignments)."""
-    cand_norm = _normalize_for_fuzzy(desired_ev.get("summary"))
+    cand_norm, cand_subj, cand_body = _split_subject_and_body_for_fuzzy(desired_ev.get("summary"))
     cand_date = _parse_date(desired_ev.get("target_date"))
     if not cand_norm or not cand_date:
         return None
@@ -461,16 +560,13 @@ def _find_fuzzy_existing_match(
         ex_date = _parse_date(ex.get("date"))
         if not ex_date or abs((ex_date - cand_date).days) > max_day_delta:
             continue
-        ex_norm = ex.get("fuzzy_title") or ""
+        ex_norm, ex_subj, ex_body = ex.get("fuzzy_parts") or _split_subject_and_body_for_fuzzy(ex.get("summary"))
         if not ex_norm:
             continue
 
-        if cand_norm == ex_norm:
-            score = 1.0
-        elif min(len(cand_norm), len(ex_norm)) >= 4 and (cand_norm in ex_norm or ex_norm in cand_norm):
-            score = 0.92
-        else:
-            score = difflib.SequenceMatcher(None, cand_norm, ex_norm).ratio()
+        score = _fuzzy_pair_score(cand_norm, ex_norm)
+        if (bool(cand_subj) != bool(ex_subj)) or (cand_subj and ex_subj and cand_subj == ex_subj):
+            score = max(score, _fuzzy_pair_score(cand_body, ex_body))
 
         if score >= threshold and score > best_score:
             best_score = score
@@ -506,6 +602,7 @@ def build_desired_events(
     desired: List[Dict[str, Any]] = []
     claimed_sync_ids: set[str] = set()
     claimed_signatures: set[Tuple[str, str, str]] = set()
+    claimed_external_ids: set[Tuple[str, str]] = set()
     deferred_future_notes: List[str] = []
     demoted_event_notices: List[Dict[str, Any]] = []
 
@@ -548,21 +645,23 @@ def build_desired_events(
             continue
 
         ext_id = _norm_text(item.get("external_id"))
+        ext_slug = _slug_id(ext_id) if ext_id else ""
+        clean_title = _strip_redundant_assignment_prefix(title, subject)
         url_id = extract_url_stable_id(url)
         if ext_id:
-            sync_id = f"{source}:assignment:{_slug_id(ext_id)}"
+            sync_id = f"{source}:assignment:{ext_slug}"
             has_stable = True
         elif url_id:
             sync_id = f"{source}:assignment:{url_id}"
             has_stable = True
         else:
-            sync_id = f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(title))}"
+            sync_id = f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title))}"
             has_stable = False
 
         tag = "[Classi課題]" if source == "classi" else "[ロイロ課題]" if source == "loilo" else "[学校課題]"
         status_prefix = "[提出済]" if submitted else ""
         subj_part = f"{subject}: " if subject else ""
-        summary = f"{status_prefix}{tag} {subj_part}{title}"
+        summary = f"{status_prefix}{tag} {subj_part}{clean_title}"
 
         if due_time and not (due_time == (0, 0)):
             end_dt = dt.datetime(due_date_obj.year, due_date_obj.month, due_date_obj.day, due_time[0], due_time[1], tzinfo=JST)
@@ -602,15 +701,17 @@ def build_desired_events(
             source=source,
             kind="assignment",
             target_date=due_date_obj.isoformat(),
+            external_id=ext_slug,
         )
 
         _claim_desired_event(
             ev_obj=ev_obj,
-            fallback_sync_id=f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(title), due_date_obj.isoformat())}",
-            signature=("assignment", due_date_obj.isoformat(), _normalize_for_fuzzy(f"{subject} {title}")),
+            fallback_sync_id=f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}",
+            signature=("assignment", due_date_obj.isoformat(), _normalize_for_fuzzy(f"{subject} {clean_title}")),
             existing_index=existing_index,
             claimed_sync_ids=claimed_sync_ids,
             claimed_signatures=claimed_signatures,
+            claimed_external_ids=claimed_external_ids,
             fuzzy_threshold=fuzzy_threshold,
             desired=desired,
         )
@@ -636,12 +737,13 @@ def build_desired_events(
 
         category = _norm_text(item.get("category")) or "学校情報"
         ext_id = _norm_text(item.get("external_id"))
+        ext_slug = _slug_id(ext_id) if ext_id else ""
         url = _norm_text(item.get("url"))
         url_id = extract_url_stable_id(url)
         details = _norm_text(item.get("details") or item.get("notes"))
 
         if ext_id:
-            sync_id = f"{source}:event:{_slug_id(ext_id)}:{date_obj.isoformat()}"
+            sync_id = f"{source}:event:{ext_slug}:{date_obj.isoformat()}"
             has_stable = True
         elif url_id:
             sync_id = f"{source}:event:{url_id}:{date_obj.isoformat()}"
@@ -701,6 +803,7 @@ def build_desired_events(
             source=source,
             kind="event",
             target_date=date_obj.isoformat(),
+            external_id=ext_slug,
         )
 
         _claim_desired_event(
@@ -710,6 +813,7 @@ def build_desired_events(
             existing_index=existing_index,
             claimed_sync_ids=claimed_sync_ids,
             claimed_signatures=claimed_signatures,
+            claimed_external_ids=claimed_external_ids,
             fuzzy_threshold=fuzzy_threshold,
             desired=desired,
         )
