@@ -1192,6 +1192,8 @@ def format_3lines_summary(data_dir: Path) -> str:
                     auth_warn.append(f"{label}要再ログイン")
                 elif st.get("status") not in ("ok", None):
                     auth_warn.append(f"{label}取得異常({st.get('status')})")
+            if col.get("ai_partial_failure"):
+                auth_warn.append("AI解析一部保留（次回自動再試行）")
         except Exception:
             pass
 

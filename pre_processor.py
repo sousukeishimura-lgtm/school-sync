@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
 school-sync pre_processor.py
-- 3状態判定 (noop / summary_only / needs_prepare)
-- 構造化ソースの0トークンバイパス
+- 3状態判定 (noop / summary_only / needs_prepare) + summary_only 用日付更新 (refresh-summary)
+- 構造化ソースの0トークンバイパス (ロイロ提出箱の「今日/明日/明後日/M月D日」決定論的解決を含む)
+- Classi 長文セクションの投稿単位チャンク分割 (14,000文字欠落防止 + 既出投稿の0トークン化)
 - アイテム単位SHA-256キャッシュ (TTL 30日 / LRU 500件 / ネガティブキャッシュ / 権限600アトミック書込)
-- ref_id 出力圧縮・メタデータ復元・[OCR要確認]自動付与
-- 時間割の動的注入・時限→時刻の後段補完・長文テキストのキーワード優先スマートトリミング
-- AI失敗時のグレースフル・デグラデーション・PIIゼロのMETRICSログ出力
+- ref_id 出力圧縮・メタデータ復元・[OCR要確認]自動付与 (日本語日付タイムライン対応)
+- 時間割の動的注入 (1〜8限対応)・時限→時刻の後段補完・長文テキストのキーワード優先スマートトリミング
+- 1バッチ上限による ARG_MAX 保護・AI失敗時のグレースフル・デグラデーション・PIIゼロのMETRICSログ出力
 Python 3 標準ライブラリのみで動作。
 """
 
@@ -27,22 +28,25 @@ SCHEMA_VERSION = 1
 DEFAULT_CACHE_TTL_DAYS = 30
 DEFAULT_CACHE_MAX_ITEMS = 500
 DEFAULT_MAX_ITEM_CHARS = 800
+DEFAULT_MAX_AI_ITEMS_PER_RUN = 25
+DEFAULT_MAX_AI_INPUT_CHARS = 24000
 DEFAULT_EVENING_ROLLOVER_HOUR = 18
 
 JST = dt.timezone(dt.timedelta(hours=9))
 
 DEFAULT_PERIOD_TIMES: dict[str, tuple[str, str]] = {
-    "1": ("08:50", "09:40"),
-    "2": ("09:50", "10:40"),
-    "3": ("10:50", "11:40"),
-    "4": ("11:50", "12:40"),
-    "5": ("13:25", "14:15"),
-    "6": ("14:25", "15:15"),
-    "7": ("15:25", "16:15"),
+    "1": ("08:50", "09:35"),
+    "2": ("09:45", "10:30"),
+    "3": ("10:40", "11:25"),
+    "4": ("11:35", "12:20"),
+    "5": ("13:20", "14:05"),
+    "6": ("14:15", "15:00"),
+    "7": ("15:10", "15:55"),
+    "8": ("16:10", "16:55"),
 }
 
 TIMETABLE_TRIGGER_RE = re.compile(
-    r"(時間割変更|授業変更|時程変更|特別時程|補習|教室変更|自習|[1-7１-７]限|担当)"
+    r"(時間割変更|授業変更|時程変更|特別時程|補習|教室変更|自習|[1-8１-８]限|担当)"
 )
 
 IMPORTANT_LINE_RE = re.compile(
@@ -52,7 +56,7 @@ IMPORTANT_LINE_RE = re.compile(
 )
 
 VOLATILE_NOISE_RE = re.compile(
-    r"(既読\s*\d+\s*人?|未読\s*\d+\s*件?|\d+\s*件のコメント|閲覧数\s*\d+)"
+    r"(既読\s*\d+\s*人?|未読\s*\d+\s*件?|\d+\s*件のコメント|閲覧数\s*\d+|見ました\s*既読\s*\d*\s*\d*)"
 )
 
 OCR_BLOCK_RE = re.compile(
@@ -60,12 +64,18 @@ OCR_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 
-TIMELINE_HEADER_RE = re.compile(
-    r"^\s*(?:(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2}(?:\s+\d{1,2}:\d{2})?)\s*\([^)]*->[^)]*\)\s*"
+_TIMELINE_DATE_PATTERN = (
+    r"(?:\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}[/-]\d{1,2}|\d{1,2}月\d{1,2}日)"
+    r"(?:\s*[（(][^）)]*[）)])?"
+    r"(?:\s+\d{1,2}:\d{2})?"
 )
 
-TIMELINE_DATE_PREFIX_RE = re.compile(
-    r"^\s*((?:\d{4}[/-])?\d{1,2}[/-]\d{1,2}(?:\s+\d{1,2}:\d{2})?)"
+TIMELINE_DATE_PREFIX_RE = re.compile(rf"^\s*({_TIMELINE_DATE_PATTERN})")
+TIMELINE_HEADER_RE = re.compile(rf"^\s*{_TIMELINE_DATE_PATTERN}\s*\([^)]*->[^)]*\)\s*")
+
+CLASSI_POST_BOUNDARY_RE = re.compile(
+    r"^(?:\d{4}[/年-]\d{1,2}[/月-]\d{1,2}日?(?:\([^)]*\))?(?:\s+\d{1,2}:\d{2})?|"
+    r"\d{1,2}月\d{1,2}日(?:\([^)]*\))?(?:\s+\d{1,2}:\d{2})?)\s*$"
 )
 
 
@@ -160,6 +170,64 @@ def smart_trim(text: str, max_chars: int = DEFAULT_MAX_ITEM_CHARS) -> str:
     return result + "\n…(省略)"
 
 
+def split_classi_section_text(text: str, max_chunk_chars: int = 1200) -> list[str]:
+    """Classiの長文セクションを投稿・段落単位の独立チャンクへ分割し、個別キャッシュを可能にする。"""
+    cleaned = (text or "").replace("\r", "").strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chunk_chars:
+        return [cleaned]
+
+    raw_blocks: list[str] = []
+    cur: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if cur:
+                raw_blocks.append("\n".join(cur))
+                cur = []
+            continue
+        if CLASSI_POST_BOUNDARY_RE.match(line) and cur:
+            raw_blocks.append("\n".join(cur))
+            cur = [line]
+            continue
+        cur.append(line)
+    if cur:
+        raw_blocks.append("\n".join(cur))
+
+    chunks: list[str] = []
+    buf = ""
+    for blk in raw_blocks:
+        if len(blk) > max_chunk_chars:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            sub_buf = ""
+            for ln in blk.splitlines():
+                if not sub_buf:
+                    sub_buf = ln
+                elif len(sub_buf) + 1 + len(ln) <= max_chunk_chars:
+                    sub_buf += "\n" + ln
+                else:
+                    chunks.append(sub_buf)
+                    sub_buf = ln
+            if sub_buf:
+                chunks.append(sub_buf)
+            continue
+
+        if not buf:
+            buf = blk
+        elif len(buf) < 120 and len(buf) + 2 + len(blk) <= max_chunk_chars:
+            buf = buf + "\n\n" + blk
+        else:
+            chunks.append(buf)
+            buf = blk
+    if buf:
+        chunks.append(buf)
+
+    return [c for c in chunks if c.strip()]
+
+
 def extract_timetable_hint(timetable_path: Path | None, texts: list[str], today: dt.date) -> str | None:
     if not timetable_path or not timetable_path.exists():
         return None
@@ -178,7 +246,7 @@ def extract_timetable_hint(timetable_path: Path | None, texts: list[str], today:
     matched_lines = [
         ln.strip()
         for ln in content.splitlines()
-        if ln.strip() and (any(d in ln for d in target_days) or ln.startswith("| 時限") or ln.startswith("#"))
+        if ln.strip() and (any(d in ln for d in target_days) or ln.startswith("| 時限") or ln.startswith("| 限") or ln.startswith("#"))
     ]
     hint = "\n".join(matched_lines)
     return hint[:1200] if hint else content[:1200]
@@ -259,21 +327,55 @@ def prune_cache(cache: dict[str, Any], now: dt.datetime, ttl_days: int, max_item
     return {"schemaVersion": SCHEMA_VERSION, "entries": kept}
 
 
+def _resolve_month_day(month: int, day: int, base_date: dt.date) -> str | None:
+    best: dt.date | None = None
+    best_abs = 10**9
+    for y in (base_date.year - 1, base_date.year, base_date.year + 1):
+        try:
+            cand = dt.date(y, month, day)
+        except ValueError:
+            continue
+        diff = (cand - base_date).days
+        if -60 <= diff <= 300 and abs(diff) < best_abs:
+            best_abs = abs(diff)
+            best = cand
+    return best.isoformat() if best else None
+
+
 def _extract_due_from_deadline(
     sub: dict[str, Any],
+    base_date: dt.date,
 ) -> tuple[str | None, str | None, str]:
     due_date = sub.get("due_date") or sub.get("deadline_date")
     due_time = sub.get("due_time") or sub.get("deadline_time")
     deadline_raw = str(sub.get("deadline_text") or sub.get("deadline") or "").strip()
+
     if not due_date and deadline_raw:
         m = re.search(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})", deadline_raw)
         if m:
             due_date = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        elif "明後日" in deadline_raw:
+            due_date = (base_date + dt.timedelta(days=2)).isoformat()
+        elif "明日" in deadline_raw:
+            due_date = (base_date + dt.timedelta(days=1)).isoformat()
+        elif "今日" in deadline_raw:
+            due_date = base_date.isoformat()
+        else:
+            md = re.search(r"(\d{1,2})月(\d{1,2})日", deadline_raw)
+            if md:
+                due_date = _resolve_month_day(int(md.group(1)), int(md.group(2)), base_date)
+
     if not due_time and deadline_raw:
         tm = re.search(r"(\d{1,2}):(\d{2})", deadline_raw)
         if tm:
             due_time = f"{int(tm.group(1)):02d}:{int(tm.group(2)):02d}"
-    return (str(due_date) if due_date else None), (str(due_time) if due_time else None), deadline_raw
+
+    if due_date and any(w in deadline_raw for w in ("今日", "明日", "明後日")):
+        stable_note = f"{due_date} {due_time}".strip() if due_time else due_date
+    else:
+        stable_note = deadline_raw
+
+    return (str(due_date) if due_date else None), (str(due_time) if due_time else None), stable_note
 
 
 def _parse_timeline_entry_str(entry: str) -> tuple[str, bool, int | None]:
@@ -281,7 +383,7 @@ def _parse_timeline_entry_str(entry: str) -> tuple[str, bool, int | None]:
     posted_at = ""
     dm = TIMELINE_DATE_PREFIX_RE.match(text)
     if dm:
-        posted_at = dm.group(1).replace("/", "-")
+        posted_at = dm.group(1).replace("/", "-").strip()
 
     ocr_matches = list(OCR_BLOCK_RE.finditer(text))
     if not ocr_matches:
@@ -301,22 +403,26 @@ def _parse_timeline_entry_str(entry: str) -> tuple[str, bool, int | None]:
     return posted_at, is_ocr_only, ocr_conf
 
 
-def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def extract_items_from_raw(
+    raw: dict[str, Any],
+    base_date: dt.date,
+    aliases: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     bypassed_assignments: list[dict[str, Any]] = []
     unstructured_items: list[dict[str, Any]] = []
+    alias_map = aliases or {}
 
     # 1. ロイロノート
     loilo = raw.get("loilo", {})
     if isinstance(loilo, dict) and loilo.get("status", "ok") == "ok":
-        # 実仕様: フラット構造 (active_submissions / recent_timeline)
         for sub in loilo.get("active_submissions") or []:
             if not isinstance(sub, dict):
                 continue
-            subject = str(sub.get("course") or sub.get("subject") or "").strip()
+            subject = normalize_subject(str(sub.get("course") or sub.get("subject") or "").strip(), alias_map)
             title = str(sub.get("title") or "").strip()
             if not title:
                 continue
-            due_date, due_time, deadline_raw = _extract_due_from_deadline(sub)
+            due_date, due_time, stable_note = _extract_due_from_deadline(sub, base_date)
             if due_date:
                 clean_title = re.sub(r"^\[ロイロ課題\]\s*", "", title).strip()
                 clean_title = strip_subject_prefix(clean_title, subject)
@@ -331,7 +437,7 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                         "due_time": due_time,
                         "submitted": bool(sub.get("submitted", False)),
                         "url": str(sub.get("url") or ""),
-                        "details": deadline_raw,
+                        "details": stable_note,
                     }
                 )
             else:
@@ -344,14 +450,14 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                         "url": str(sub.get("url") or ""),
                         "is_ocr_only": False,
                         "ocr_conf": None,
-                        "text": f"提出箱: {title} / 締切表記: {deadline_raw}",
+                        "text": f"提出箱: {title} / 締切表記: {stable_note}",
                     }
                 )
 
         for course_tl in loilo.get("recent_timeline") or []:
             if not isinstance(course_tl, dict):
                 continue
-            subject = str(course_tl.get("course") or course_tl.get("subject") or "").strip()
+            subject = normalize_subject(str(course_tl.get("course") or course_tl.get("subject") or "").strip(), alias_map)
             for entry in course_tl.get("entries") or []:
                 if not isinstance(entry, str) or not entry.strip():
                     continue
@@ -369,23 +475,21 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                     }
                 )
 
-        # 後方互換: courses 配列形式
         for course in loilo.get("courses") or []:
             if not isinstance(course, dict):
                 continue
-            subject = str(course.get("name") or course.get("subject") or "").strip()
-
-            # 提出箱（構造化バイパス対象）
+            subject = normalize_subject(str(course.get("name") or course.get("subject") or "").strip(), alias_map)
             for sub in course.get("submissions") or []:
                 if not isinstance(sub, dict):
                     continue
                 title = str(sub.get("title") or "").strip()
                 if not title:
                     continue
-                due_date, due_time, deadline_raw = _extract_due_from_deadline(sub)
-
+                due_date, due_time, stable_note = _extract_due_from_deadline(sub, base_date)
                 if due_date:
-                    full_title = f"[ロイロ課題] {subject}: {title}" if subject else f"[ロイロ課題] {title}"
+                    clean_title = re.sub(r"^\[ロイロ課題\]\s*", "", title).strip()
+                    clean_title = strip_subject_prefix(clean_title, subject)
+                    full_title = f"[ロイロ課題] {subject}: {clean_title}" if subject else f"[ロイロ課題] {clean_title}"
                     bypassed_assignments.append(
                         {
                             "source": "loilo_submission",
@@ -396,7 +500,7 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                             "due_time": due_time,
                             "submitted": bool(sub.get("submitted", False)),
                             "url": str(sub.get("url") or ""),
-                            "details": deadline_raw,
+                            "details": stable_note,
                         }
                     )
                 else:
@@ -409,11 +513,10 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                             "url": str(sub.get("url") or ""),
                             "is_ocr_only": False,
                             "ocr_conf": None,
-                            "text": f"提出箱: {title} / 締切表記: {deadline_raw}",
+                            "text": f"提出箱: {title} / 締切表記: {stable_note}",
                         }
                     )
 
-            # タイムライン（非構造化対象）
             for entry in course.get("timeline") or []:
                 if not isinstance(entry, dict):
                     continue
@@ -428,72 +531,71 @@ def extract_items_from_raw(raw: dict[str, Any]) -> tuple[list[dict[str, Any]], l
                     conf_label = f" (conf:{ocr_conf})" if ocr_conf is not None else ""
                     parts.append(f"[画像OCR{conf_label}: <ocr_text>{ocr}</ocr_text>]")
                 combined = "\n".join(parts).strip()
-                if not combined:
-                    continue
-                unstructured_items.append(
-                    {
-                        "source": "loilo_timeline",
-                        "subject": subject,
-                        "posted_at": str(entry.get("posted_at") or entry.get("date") or ""),
-                        "external_id": str(entry.get("external_id") or entry.get("id") or ""),
-                        "url": str(entry.get("url") or ""),
-                        "is_ocr_only": is_ocr_only,
-                        "ocr_conf": ocr_conf,
-                        "text": combined,
-                    }
-                )
+                if combined:
+                    unstructured_items.append(
+                        {
+                            "source": "loilo_timeline",
+                            "subject": subject,
+                            "posted_at": str(entry.get("posted_at") or entry.get("date") or ""),
+                            "external_id": str(entry.get("external_id") or entry.get("id") or ""),
+                            "url": str(entry.get("url") or ""),
+                            "is_ocr_only": is_ocr_only,
+                            "ocr_conf": ocr_conf,
+                            "text": combined,
+                        }
+                    )
 
-    # 2. Classi
+    # 2. Classi (長文セクションは投稿単位チャンク分割して個別キャッシュ)
     classi = raw.get("classi", {})
     if isinstance(classi, dict) and classi.get("status", "ok") == "ok":
         sections = classi.get("sections") or {}
         if isinstance(sections, dict):
             for sec_name, sec_items in sections.items():
                 if isinstance(sec_items, str) and sec_items.strip():
-                    unstructured_items.append(
-                        {
-                            "source": f"classi_{sec_name}",
-                            "subject": sec_name,
-                            "posted_at": "",
-                            "external_id": "",
-                            "url": "",
-                            "is_ocr_only": False,
-                            "ocr_conf": None,
-                            "text": sec_items.strip(),
-                        }
-                    )
-                elif isinstance(sec_items, dict):
-                    text = str(sec_items.get("text") or "").strip()
-                    if text:
+                    for chunk in split_classi_section_text(sec_items):
                         unstructured_items.append(
                             {
                                 "source": f"classi_{sec_name}",
                                 "subject": sec_name,
                                 "posted_at": "",
                                 "external_id": "",
-                                "url": str(sec_items.get("url") or ""),
+                                "url": "",
                                 "is_ocr_only": False,
                                 "ocr_conf": None,
-                                "text": text,
+                                "text": chunk,
+                            }
+                        )
+                elif isinstance(sec_items, dict):
+                    text = str(sec_items.get("text") or "").strip()
+                    sec_url = str(sec_items.get("url") or "")
+                    for chunk in split_classi_section_text(text):
+                        unstructured_items.append(
+                            {
+                                "source": f"classi_{sec_name}",
+                                "subject": sec_name,
+                                "posted_at": "",
+                                "external_id": "",
+                                "url": sec_url,
+                                "is_ocr_only": False,
+                                "ocr_conf": None,
+                                "text": chunk,
                             }
                         )
                 elif isinstance(sec_items, list):
                     for idx, entry in enumerate(sec_items):
-                        if isinstance(entry, str):
-                            text = entry.strip()
-                            if text:
-                                unstructured_items.append(
-                                    {
-                                        "source": f"classi_{sec_name}",
-                                        "subject": sec_name,
-                                        "posted_at": "",
-                                        "external_id": f"{sec_name}_{idx}",
-                                        "url": "",
-                                        "is_ocr_only": False,
-                                        "ocr_conf": None,
-                                        "text": text,
-                                    }
-                                )
+                        if isinstance(entry, str) and entry.strip():
+                            unstructured_items.append(
+                                {
+                                    "source": f"classi_{sec_name}",
+                                    "subject": sec_name,
+                                    "posted_at": "",
+                                    "external_id": f"{sec_name}_{idx}",
+                                    "url": "",
+                                    "is_ocr_only": False,
+                                    "ocr_conf": None,
+                                    "text": entry.strip(),
+                                }
+                            )
                         elif isinstance(entry, dict):
                             title = str(entry.get("title") or "").strip()
                             body = str(entry.get("body") or entry.get("text") or "").strip()
@@ -588,6 +690,23 @@ def cmd_check_state(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_refresh_summary(args: argparse.Namespace) -> int:
+    """summary_only 時に collected.json の collected_at / run_date を現在 JST へ更新する。"""
+    col_path = Path(args.collected)
+    col = load_json_safe(col_path, None)
+    if not isinstance(col, dict):
+        print("ERROR: collected.json not found or invalid", file=sys.stderr)
+        return 1
+    now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=JST)
+    col["collected_at"] = now.isoformat()
+    col["run_date"] = now.date().isoformat()
+    atomic_write_json(col_path, col)
+    print(json.dumps({"ok": True, "collected_at": col["collected_at"], "run_date": col["run_date"]}, ensure_ascii=False))
+    return 0
+
+
 def cmd_prepare(args: argparse.Namespace) -> int:
     raw = load_json_safe(Path(args.raw), {})
     config = load_json_safe(Path(args.config), {})
@@ -599,11 +718,20 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     ttl_days = int(config.get("parsed_cache_ttl_days", DEFAULT_CACHE_TTL_DAYS))
     max_items = int(config.get("parsed_cache_max_items", DEFAULT_CACHE_MAX_ITEMS))
     max_chars = int(config.get("max_item_chars", DEFAULT_MAX_ITEM_CHARS))
+    max_ai_items = int(config.get("max_ai_items_per_run", DEFAULT_MAX_AI_ITEMS_PER_RUN))
+    max_ai_input_chars = int(config.get("max_ai_input_chars", DEFAULT_MAX_AI_INPUT_CHARS))
+    aliases = config.get("subject_aliases") or {}
+
+    run_date_str = str(raw.get("run_date") or now.date().isoformat())
+    try:
+        base_date = dt.date.fromisoformat(run_date_str)
+    except ValueError:
+        base_date = now.date()
 
     cache = prune_cache(load_json_safe(cache_path, {}), now, ttl_days, max_items)
     entries = cache["entries"]
 
-    bypassed_assignments, unstructured_items = extract_items_from_raw(raw)
+    bypassed_assignments, unstructured_items = extract_items_from_raw(raw, base_date=base_date, aliases=aliases)
 
     cached_assignments: list[dict[str, Any]] = []
     cached_events: list[dict[str, Any]] = []
@@ -612,6 +740,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     ref_map: dict[str, dict[str, Any]] = {}
 
     cached_count = 0
+    ai_chars_budget = 0
+    batch_truncated = False
+
     for item in unstructured_items:
         item_hash = compute_item_hash(
             item["source"], item["subject"], item["text"], item.get("external_id", "")
@@ -624,6 +755,11 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             cached_events.extend(entry.get("events", []))
             cached_notices.extend(entry.get("notices", []))
         else:
+            trimmed = smart_trim(item["text"], max_chars=max_chars)
+            est_chars = len(trimmed) + 160
+            if len(ai_items) >= max_ai_items or (ai_items and ai_chars_budget + est_chars > max_ai_input_chars):
+                batch_truncated = True
+                continue
             ref_id = len(ai_items) + 1
             ai_items.append(
                 {
@@ -633,9 +769,10 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                     "posted_at": item["posted_at"],
                     "is_ocr_only": item["is_ocr_only"],
                     "ocr_conf": item["ocr_conf"],
-                    "text": smart_trim(item["text"], max_chars=max_chars),
+                    "text": trimmed,
                 }
             )
+            ai_chars_budget += est_chars
             ref_map[str(ref_id)] = {
                 "item_hash": item_hash,
                 "source": item["source"],
@@ -652,7 +789,6 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     needs_ai = len(ai_items) > 0
     classi_raw = raw.get("classi") if isinstance(raw.get("classi"), dict) else {}
     loilo_raw = raw.get("loilo") if isinstance(raw.get("loilo"), dict) else {}
-    run_date = str(raw.get("run_date") or now.date().isoformat())
     sources_obj = {
         "classi": {
             "status": str(classi_raw.get("status", "unknown")),
@@ -665,8 +801,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     }
     meta = {
         "collected_at": now.isoformat(),
-        "run_date": run_date,
+        "run_date": run_date_str,
         "sources": sources_obj,
+        "batch_truncated": batch_truncated,
         "metrics": {
             "items_total": len(bypassed_assignments) + len(unstructured_items),
             "items_bypassed": len(bypassed_assignments),
@@ -696,7 +833,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     else:
         collected = {
             "collected_at": now.isoformat(),
-            "run_date": run_date,
+            "run_date": run_date_str,
             "sources": sources_obj,
             "assignments": bypassed_assignments + cached_assignments,
             "events": cached_events,
@@ -718,6 +855,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 "mode": "ai_called" if needs_ai else "bypass_only",
                 "items_sent_to_ai": len(ai_items),
                 "ai_input_chars": ai_input_chars,
+                "batch_truncated": batch_truncated,
             },
             ensure_ascii=False,
         )
@@ -748,7 +886,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
     new_events: list[dict[str, Any]] = []
     new_notices: list[dict[str, Any]] = []
 
-    ai_partial_failure = False
+    ai_partial_failure = bool(meta.get("batch_truncated", False))
     ai_output_chars = 0
 
     if args.ai_failed:
@@ -758,12 +896,14 @@ def cmd_merge(args: argparse.Namespace) -> int:
             raw_ai_text = Path(args.ai_output).read_text(encoding="utf-8")
             ai_output_chars = len(raw_ai_text)
             parsed = parse_ai_json_text(raw_ai_text)
+            parse_ok = True
         except Exception as exc:
             print(f"WARN: AI output parse failed ({type(exc).__name__}); falling back to partial sync", file=sys.stderr)
             ai_partial_failure = True
+            parse_ok = False
             parsed = {"results": []}
 
-        if not ai_partial_failure:
+        if parse_ok:
             ref_map = meta.get("ref_map") or {}
             processed_refs: set[str] = set()
 
@@ -909,6 +1049,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--force", action="store_true")
     p_chk.add_argument("--now", default="")
 
+    p_ref = sub.add_parser("refresh-summary")
+    p_ref.add_argument("--collected", required=True)
+    p_ref.add_argument("--now", default="")
+
     p_prep = sub.add_parser("prepare")
     p_prep.add_argument("--raw", required=True)
     p_prep.add_argument("--cache", required=True)
@@ -936,6 +1080,8 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.cmd == "check-state":
         return cmd_check_state(args)
+    if args.cmd == "refresh-summary":
+        return cmd_refresh_summary(args)
     if args.cmd == "prepare":
         return cmd_prepare(args)
     if args.cmd == "merge":

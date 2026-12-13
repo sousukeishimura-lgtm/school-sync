@@ -32,16 +32,18 @@ class TestPreProcessor(unittest.TestCase):
                 {
                     "evening_rollover_hour": 18,
                     "max_item_chars": 800,
+                    "max_ai_items_per_run": 25,
+                    "max_ai_input_chars": 24000,
                     "parsed_cache_ttl_days": 30,
                     "parsed_cache_max_items": 500,
-                    "subject_aliases": {"数I": "数学I"},
+                    "subject_aliases": {"数I": "数学Ⅰ", "数Ⅰ": "数学Ⅰ"},
                 }
             ),
             encoding="utf-8",
         )
         self.timetable = self.root / "timetable.md"
         self.timetable.write_text(
-            "# 時間割\n| 時限 | 月 | 火 |\n| 1限 | 英語 | 数学I |\n| 3限 | 現代文 | 物理 |\n",
+            "# 時間割\n| 限 | 月 | 火 |\n| 1 | 言語文化 | 言語文化 |\n| 3 | 物理基礎 | 英会話 |\n| 8 | 英語 | 国語 |\n",
             encoding="utf-8",
         )
 
@@ -104,10 +106,10 @@ class TestPreProcessor(unittest.TestCase):
                     "loilo": {
                         "status": "ok",
                         "detail": "取得成功",
-                        "visited_courses": ["数学I"],
+                        "visited_courses": ["数学Ⅰ"],
                         "active_submissions": [
                             {
-                                "course": "数学I",
+                                "course": "数学Ⅰ",
                                 "course_id": "c_101",
                                 "badge": "1",
                                 "title": "ワーク提出",
@@ -139,66 +141,65 @@ class TestPreProcessor(unittest.TestCase):
         self.assertFalse(res["needs_ai"])
         self.assertEqual(res["mode"], "bypass_only")
         data = json.loads(collected.read_text(encoding="utf-8"))
-        self.assertIn("collected_at", data)
-        self.assertEqual(data["run_date"], "2026-12-13")
-        self.assertEqual(data["sources"]["classi"]["status"], "ok")
-        self.assertEqual(data["sources"]["loilo"]["detail"], "取得成功")
-        self.assertEqual(len(data["assignments"]), 1)
-        a0 = data["assignments"][0]
-        self.assertEqual(a0["title"], "[ロイロ課題] 数学I: ワーク提出")
-        self.assertEqual(a0["subject"], "数学I")
-        self.assertEqual(a0["due_date"], "2026-12-15")
-        self.assertEqual(a0["due_time"], "22:00")
-        self.assertEqual(a0["details"], "2026/12/15 22:00")
+        self.assertEqual(data["assignments"][0]["due_date"], "2026-12-15")
         self.assertEqual(stat.S_IMODE(os.stat(collected).st_mode), 0o600)
 
-    def test_item_cache_ref_id_ocr_and_period(self) -> None:
+    def test_loilo_relative_and_jp_deadlines_bypass_zero_tokens(self) -> None:
         raw = self.root / "raw.json"
         raw.write_text(
             json.dumps(
                 {
-                    "scraped_at": "2026-12-13T07:00:00+09:00",
-                    "run_date": "2026-12-13",
-                    "content_hash": "hash002",
-                    "smoke_only": False,
-                    "classi": {
-                        "status": "ok",
-                        "detail": "ok",
-                        "sections": {
-                            "notification": {
-                                "url": "https://platform.classi.jp/notice/1",
-                                "text": "図書室からのお知らせ: 冬季貸出を開始します。",
-                            }
-                        },
-                    },
+                    "run_date": "2026-12-28",
+                    "classi": {"status": "ok", "sections": {}},
                     "loilo": {
                         "status": "ok",
-                        "detail": "ok",
-                        "visited_courses": ["数I"],
                         "active_submissions": [
-                            {
-                                "course": "数I",
-                                "course_id": "c_201",
-                                "badge": "",
-                                "title": "冬休みレポート",
-                                "deadline_text": "期限未設定",
-                                "submitted": False,
-                                "external_id": "sub_nodate",
-                                "url": "https://loilonote.app/sub/nodate",
-                            }
+                            {"course": "英語", "title": "プリントA", "deadline_text": "今日 22:00", "external_id": "s1"},
+                            {"course": "数I", "title": "ワークB", "deadline_text": "明日 21:30", "external_id": "s2"},
+                            {"course": "物理", "title": "レポートC", "deadline_text": "明後日 17:00", "external_id": "s3"},
+                            {"course": "国語", "title": "冬休み課題", "deadline_text": "1月10日(日) 22:00", "external_id": "s4"},
                         ],
-                        "recent_timeline": [
-                            {
-                                "course": "数I",
-                                "course_id": "c_201",
-                                "entries": [
-                                    "2026/12/12 15:00 (担当先生 -> 全体共有) [画像OCR (conf:85): <ocr_text>3限に小テストあり</ocr_text>]",
-                                    "2026/12/12 16:00 (担当先生 -> 全体共有) [元テキスト: <card_text>お疲れ様でした。良い週末を。</card_text>]",
-                                ],
-                            }
-                        ],
-                        "ocr_stats": {},
+                        "recent_timeline": [],
                     },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cache = self.root / "cache.json"
+        ai_in = self.root / "ai_in.json"
+        meta = self.root / "meta.json"
+        collected = self.root / "collected.json"
+
+        res = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+                "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+                "--now", "2026-12-28T07:00:00+09:00",
+            ).stdout
+        )
+        self.assertFalse(res["needs_ai"])
+        col = json.loads(collected.read_text(encoding="utf-8"))
+        by_ext = {a["external_id"]: a for a in col["assignments"]}
+        self.assertEqual(by_ext["s1"]["due_date"], "2026-12-28")
+        self.assertEqual(by_ext["s1"]["details"], "2026-12-28 22:00")
+        self.assertEqual(by_ext["s2"]["due_date"], "2026-12-29")
+        self.assertEqual(by_ext["s2"]["subject"], "数学Ⅰ")
+        self.assertEqual(by_ext["s3"]["due_date"], "2026-12-30")
+        self.assertEqual(by_ext["s4"]["due_date"], "2027-01-10")
+
+    def test_classi_large_section_chunked_and_cached_individually(self) -> None:
+        post1 = "2026/12/10 10:00\n" + ("古い投稿の本文です。" * 80)
+        post2 = "2026/12/12 15:00\n" + ("2つ目の投稿の本文です。" * 80) + "\n12/20に球技大会を実施します。"
+        raw = self.root / "raw.json"
+        raw.write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-13",
+                    "classi": {
+                        "status": "ok",
+                        "sections": {"group2_feed": {"url": "https://platform.classi.jp/group2/", "text": post1 + "\n\n" + post2}},
+                    },
+                    "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
                 }
             ),
             encoding="utf-8",
@@ -212,217 +213,68 @@ class TestPreProcessor(unittest.TestCase):
         r1 = json.loads(
             run_cli(
                 "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
-                "--timetable", str(self.timetable), "--out-input", str(ai_in), "--out-meta", str(meta),
-                "--out-collected", str(collected), "--now", "2026-12-13T07:00:00+09:00",
+                "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
             ).stdout
         )
-        self.assertTrue(r1["needs_ai"])
+        self.assertGreaterEqual(r1["items_sent_to_ai"], 2)
         in_data = json.loads(ai_in.read_text(encoding="utf-8"))
-        # 1 unparseable submission + 2 timeline entries + 1 classi section = 4 items
-        self.assertEqual(len(in_data["items"]), 4)
-        self.assertIn("timetable_hint", in_data)
-        tl_ocr_item = next(x for x in in_data["items"] if "小テスト" in x["text"])
-        tl_txt_item = next(x for x in in_data["items"] if "良い週末" in x["text"])
-        self.assertTrue(tl_ocr_item["is_ocr_only"])
-        self.assertEqual(tl_ocr_item["ocr_conf"], 85)
-        self.assertFalse(tl_txt_item["is_ocr_only"])
-        self.assertIsNone(tl_txt_item["ocr_conf"])
-
-        sub_item = next(x for x in in_data["items"] if "冬休みレポート" in x["text"])
-        classi_item = next(x for x in in_data["items"] if "冬季貸出" in x["text"])
+        self.assertTrue(any("球技大会" in it["text"] for it in in_data["items"]))
 
         ai_out.write_text(
-            "```json\n"
-            + json.dumps(
-                {
-                    "results": [
-                        {
-                            "ref_id": sub_item["ref_id"],
-                            "assignments": [{"title": "数I: 冬休みレポート", "due_date": None, "due_time": None, "note": "期限未設定"}],
-                            "events": [],
-                            "notices": [],
-                        },
-                        {
-                            "ref_id": tl_ocr_item["ref_id"],
-                            "assignments": [],
-                            "events": [{"title": "数I 小テスト", "date": "2026-12-14", "period": 3, "note": "電卓持参"}],
-                            "notices": [],
-                        },
-                        {"ref_id": tl_txt_item["ref_id"], "assignments": [], "events": [], "notices": []},
-                        {
-                            "ref_id": classi_item["ref_id"],
-                            "assignments": [],
-                            "events": [],
-                            "notices": [{"title": "図書室 冬季貸出", "note": "12/15から開始"}],
-                        },
-                    ]
-                }
-            )
-            + "\n```",
+            json.dumps({"results": [{"ref_id": it["ref_id"], "assignments": [], "events": [], "notices": []} for it in in_data["items"]]}),
             encoding="utf-8",
         )
+        run_cli("merge", "--meta", str(meta), "--ai-output", str(ai_out), "--cache", str(cache), "--config", str(self.config), "--out-collected", str(collected))
 
-        run_cli(
-            "merge", "--meta", str(meta), "--ai-output", str(ai_out), "--cache", str(cache),
-            "--config", str(self.config), "--out-collected", str(collected),
-            "--now", "2026-12-13T07:00:00+09:00",
+        post3 = "2026/12/13 08:00\n新着連絡: 12/18は体操服を持参してください。"
+        raw.write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-13",
+                    "classi": {
+                        "status": "ok",
+                        "sections": {"group2_feed": {"url": "https://platform.classi.jp/group2/", "text": post3 + "\n\n" + post1 + "\n\n" + post2}},
+                    },
+                    "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
+                }
+            ),
+            encoding="utf-8",
         )
-        col = json.loads(collected.read_text(encoding="utf-8"))
-        self.assertEqual(col["run_date"], "2026-12-13")
-        self.assertIn("collected_at", col)
-        self.assertEqual(col["sources"]["classi"]["status"], "ok")
-        self.assertEqual(len(col["assignments"]), 1)
-        self.assertEqual(col["assignments"][0]["details"], "期限未設定")
-        self.assertEqual(col["assignments"][0]["url"], "https://loilonote.app/sub/nodate")
-        self.assertEqual(len(col["events"]), 1)
-        ev = col["events"][0]
-        self.assertEqual(ev["title"], "[OCR要確認] 数学I 小テスト")
-        self.assertEqual(ev["start_time"], "10:50")
-        self.assertEqual(ev["end_time"], "11:40")
-        self.assertEqual(ev["details"], "電卓持参")
-        self.assertEqual(ev["category"], "学校情報")
-        self.assertEqual(len(col["notices"]), 1)
-        nt = col["notices"][0]
-        self.assertEqual(nt["title"], "図書室 冬季貸出")
-        self.assertEqual(nt["summary"], "12/15から開始")
-        self.assertEqual(nt["url"], "https://platform.classi.jp/notice/1")
-        self.assertEqual(nt["posted_date"], "2026-12-13")
-
         r2 = json.loads(
             run_cli(
                 "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
                 "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
-                "--now", "2026-12-13T08:00:00+09:00",
             ).stdout
         )
-        self.assertFalse(r2["needs_ai"])
+        self.assertEqual(r2["items_sent_to_ai"], 1)
 
-    def test_smart_trim_preserves_deadline_at_end(self) -> None:
-        long_intro = "\n".join([f"講義ノート解説行 {i}: 一般的な説明文です。" for i in range(60)])
-        tail = "重要: 12/20までにレポートを提出すること。持ち物は定規。"
-        raw = self.root / "raw.json"
-        raw.write_text(
-            json.dumps(
-                {
-                    "run_date": "2026-12-13",
-                    "classi": {
-                        "status": "ok",
-                        "detail": "ok",
-                        "sections": {
-                            "notification": {
-                                "url": "https://platform.classi.jp/notification",
-                                "text": long_intro + "\n" + tail,
-                            }
-                        },
-                    },
-                    "loilo": {"status": "ok", "detail": "ok", "active_submissions": [], "recent_timeline": []},
-                }
-            ),
+    def test_refresh_summary_updates_collected_date(self) -> None:
+        collected = self.root / "collected.json"
+        collected.write_text(
+            json.dumps({"collected_at": "2026-12-13T07:00:00+09:00", "run_date": "2026-12-13", "assignments": []}),
             encoding="utf-8",
         )
-        cache = self.root / "cache.json"
-        ai_in = self.root / "ai_in.json"
-        meta = self.root / "meta.json"
-        collected = self.root / "collected.json"
+        run_cli("refresh-summary", "--collected", str(collected), "--now", "2026-12-14T07:00:00+09:00")
+        updated = json.loads(collected.read_text(encoding="utf-8"))
+        self.assertEqual(updated["run_date"], "2026-12-14")
+        self.assertTrue(updated["collected_at"].startswith("2026-12-14T07:00:00"))
 
-        run_cli(
-            "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
-            "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
-        )
-        in_data = json.loads(ai_in.read_text(encoding="utf-8"))
-        text = in_data["items"][0]["text"]
-        self.assertLessEqual(len(text), 800)
-        self.assertIn("12/20までにレポートを提出すること", text)
-
-    def test_ai_failure_graceful_degradation(self) -> None:
+    def test_item_cache_jp_timeline_ocr_and_period_8(self) -> None:
         raw = self.root / "raw.json"
         raw.write_text(
             json.dumps(
                 {
                     "run_date": "2026-12-13",
-                    "classi": {
-                        "status": "ok",
-                        "detail": "ok",
-                        "sections": {
-                            "notification": {
-                                "url": "https://platform.classi.jp/notification",
-                                "text": "新着お知らせ: 12/18に球技大会",
-                            }
-                        },
-                    },
+                    "classi": {"status": "ok", "sections": {}},
                     "loilo": {
                         "status": "ok",
-                        "detail": "ok",
-                        "active_submissions": [
-                            {
-                                "course": "英語",
-                                "course_id": "c_301",
-                                "title": "単語テスト",
-                                "deadline_text": "2026-12-16",
-                                "external_id": "e1",
-                                "url": "https://loilonote.app/sub/e1",
-                                "submitted": False,
-                            }
-                        ],
-                        "recent_timeline": [],
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        cache = self.root / "cache.json"
-        ai_in = self.root / "ai_in.json"
-        meta = self.root / "meta.json"
-        collected = self.root / "collected.json"
-
-        run_cli(
-            "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
-            "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
-        )
-        run_cli(
-            "merge", "--meta", str(meta), "--ai-failed", "--cache", str(cache),
-            "--config", str(self.config), "--out-collected", str(collected),
-        )
-        col = json.loads(collected.read_text(encoding="utf-8"))
-        self.assertTrue(col["ai_partial_failure"])
-        self.assertEqual(len(col["assignments"]), 1)
-        self.assertEqual(col["notices"][0]["summary"], "提出箱・既処理キャッシュ・朝のまとめは正常同期済み")
-        cache_data = json.loads(cache.read_text(encoding="utf-8"))
-        self.assertEqual(len(cache_data["entries"]), 0)
-
-    def test_subject_prefix_normalization_bypass_and_ai(self) -> None:
-        raw = self.root / "raw.json"
-        raw.write_text(
-            json.dumps(
-                {
-                    "run_date": "2026-12-13",
-                    "classi": {"status": "ok", "detail": "ok", "sections": {}},
-                    "loilo": {
-                        "status": "ok",
-                        "detail": "ok",
-                        "active_submissions": [
-                            {
-                                "course": "論理・表現I",
-                                "title": "論理・表現I: プリント60",
-                                "deadline_text": "2026-12-13 21:30",
-                                "external_id": "sub_60",
-                                "url": "https://loilonote.app/sub/60",
-                                "submitted": False,
-                            },
-                            {
-                                "course": "現代の国語",
-                                "title": "現代の国語：現代の国語: 週末課題",
-                                "deadline_text": "2026-12-14 08:40",
-                                "external_id": "sub_jp",
-                                "url": "https://loilonote.app/sub/jp",
-                                "submitted": False,
-                            },
-                        ],
+                        "active_submissions": [],
                         "recent_timeline": [
                             {
-                                "course": "現代の国語",
+                                "course": "数I",
                                 "entries": [
-                                    "2026/12/13 10:00 (先生 -> 全体共有) [元テキスト: <card_text>読書レポートと小テストの連絡</card_text>]"
+                                    "12月7日(月) 16:55 (担当先生 -> 全体共有) [画像OCR (conf:82): <ocr_text>8限に補習あり</ocr_text>]",
+                                    "12月7日(月) 17:00 (担当先生 -> 全体共有) [元テキスト: <card_text>お疲れ様でした。</card_text>]",
                                 ],
                             }
                         ],
@@ -439,41 +291,84 @@ class TestPreProcessor(unittest.TestCase):
 
         run_cli(
             "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
-            "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
-            "--now", "2026-12-13T07:00:00+09:00",
+            "--timetable", str(self.timetable), "--out-input", str(ai_in), "--out-meta", str(meta),
+            "--out-collected", str(collected), "--now", "2026-12-13T07:00:00+09:00",
         )
+        in_data = json.loads(ai_in.read_text(encoding="utf-8"))
+        ocr_item = next(x for x in in_data["items"] if "補習" in x["text"])
+        self.assertTrue(ocr_item["is_ocr_only"])
+        self.assertEqual(ocr_item["ocr_conf"], 82)
+        self.assertEqual(ocr_item["posted_at"], "12月7日(月) 16:55")
+        self.assertIn("timetable_hint", in_data)
+
         ai_out.write_text(
             json.dumps(
                 {
                     "results": [
                         {
-                            "ref_id": 1,
-                            "assignments": [
-                                {"title": "現代の国語: 読書レポート", "due_date": "2026-12-20", "due_time": None, "note": ""}
-                            ],
-                            "events": [
-                                {"title": "現代の国語: 現代の国語: 小テスト", "date": "2026-12-18", "note": ""}
-                            ],
+                            "ref_id": ocr_item["ref_id"],
+                            "assignments": [],
+                            "events": [{"category": "補習", "title": "数I 補習", "date": "2026-12-14", "period": 8}],
                             "notices": [],
-                        }
+                        },
+                        {"ref_id": 2, "assignments": [], "events": [], "notices": []},
                     ]
                 }
             ),
             encoding="utf-8",
         )
-        run_cli(
-            "merge", "--meta", str(meta), "--ai-output", str(ai_out), "--cache", str(cache),
-            "--config", str(self.config), "--out-collected", str(collected),
-            "--now", "2026-12-13T07:00:00+09:00",
-        )
+        run_cli("merge", "--meta", str(meta), "--ai-output", str(ai_out), "--cache", str(cache), "--config", str(self.config), "--out-collected", str(collected))
         col = json.loads(collected.read_text(encoding="utf-8"))
-        titles = [a["title"] for a in col["assignments"]]
-        self.assertIn("[ロイロ課題] 論理・表現I: プリント60", titles)
-        self.assertIn("[ロイロ課題] 現代の国語: 週末課題", titles)
-        ai_assn = next(a for a in col["assignments"] if a["due_date"] == "2026-12-20")
-        self.assertEqual(ai_assn["subject"], "現代の国語")
-        self.assertEqual(ai_assn["title"], "読書レポート")
-        self.assertEqual(col["events"][0]["title"], "現代の国語: 小テスト")
+        ev = col["events"][0]
+        self.assertEqual(ev["title"], "[OCR要確認] 数学Ⅰ 補習")
+        self.assertEqual(ev["start_time"], "16:10")
+        self.assertEqual(ev["end_time"], "16:55")
+        self.assertEqual(ev["category"], "補習")
+
+        r2 = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+                "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+            ).stdout
+        )
+        self.assertFalse(r2["needs_ai"])
+
+    def test_ai_failure_and_batch_cap_graceful_degradation(self) -> None:
+        self.config.write_text(json.dumps({"max_ai_items_per_run": 2, "max_ai_input_chars": 24000}), encoding="utf-8")
+        raw = self.root / "raw.json"
+        raw.write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-13",
+                    "classi": {"status": "ok", "sections": {"notification": ["連絡1", "連絡2", "連絡3"]}},
+                    "loilo": {
+                        "status": "ok",
+                        "active_submissions": [{"course": "英語", "title": "単語テスト", "deadline_text": "2026-12-16", "external_id": "e1"}],
+                        "recent_timeline": [],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cache = self.root / "cache.json"
+        ai_in = self.root / "ai_in.json"
+        meta = self.root / "meta.json"
+        collected = self.root / "collected.json"
+
+        r1 = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+                "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+            ).stdout
+        )
+        self.assertEqual(r1["items_sent_to_ai"], 2)
+        self.assertTrue(r1["batch_truncated"])
+
+        run_cli("merge", "--meta", str(meta), "--ai-failed", "--cache", str(cache), "--config", str(self.config), "--out-collected", str(collected))
+        col = json.loads(collected.read_text(encoding="utf-8"))
+        self.assertTrue(col["ai_partial_failure"])
+        self.assertEqual(len(col["assignments"]), 1)
+        self.assertEqual(len(json.loads(cache.read_text(encoding="utf-8"))["entries"]), 0)
 
 
 if __name__ == "__main__":

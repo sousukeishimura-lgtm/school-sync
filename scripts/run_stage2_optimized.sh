@@ -37,7 +37,6 @@ PROMPT_FILE="$REPO_DIR/prompt.md"
 mkdir -p "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 
-# timeout コマンドの互換吸収
 TIMEOUT_ARR=()
 if command -v timeout >/dev/null 2>&1; then
   TIMEOUT_ARR=(timeout 300)
@@ -157,12 +156,13 @@ STATE="$("$PYTHON_BIN" -c 'import json,sys; print(json.loads(sys.stdin.read()).g
 
 if [ "$STATE" = "noop" ]; then
   echo "METRICS: mode=noop items_total=0 items_bypassed=0 items_cached=0 items_sent_to_ai=0 ai_input_chars=0 ai_output_chars=0" >&2
-  "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --print-3lines
+  printf '取得: 変更なし / 新規登録: 0件 / 重複スキップ: 0件\n主な内容: 新規予定なし\n要確認: なし\n'
   exit 0
 fi
 
 if [ "$STATE" = "summary_only" ] && [ -f "$COLLECTED_FILE" ]; then
   echo "METRICS: mode=summary_only items_total=0 items_bypassed=0 items_cached=0 items_sent_to_ai=0 ai_input_chars=0 ai_output_chars=0" >&2
+  "$PYTHON_BIN" "$REPO_DIR/pre_processor.py" refresh-summary --collected "$COLLECTED_FILE" >/dev/null
   sync_calendar 1
   exit 0
 fi
@@ -214,7 +214,7 @@ if [ ! -s "$AI_OUTPUT_FILE" ]; then
   AI_FAILED=1
 fi
 
-# 4. merge + カレンダー同期（失敗・部分失敗時は --record-synced せず次回再試行）
+# 4. merge + カレンダー同期（失敗・部分失敗・バッチ上限超過時は --record-synced せず次回再試行）
 if [ "$AI_FAILED" -eq 1 ]; then
   "$PYTHON_BIN" "$REPO_DIR/pre_processor.py" merge \
     --meta "$AI_META_FILE" \
