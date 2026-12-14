@@ -597,6 +597,10 @@ def build_desired_events(
 
     require_stable_id = bool(config.get("require_stable_id_for_standalone_events", False))
     fuzzy_threshold = float(config.get("fuzzy_dedup_threshold", 0.78))
+    # All-day advance notice for assignments, N days before the due date.
+    # 0 (or negative) disables it. Notices whose date has already passed
+    # relative to the run date are skipped.
+    notice_days_before = int(config.get("assignment_notice_days_before", 3))
     existing_index = existing_map or {}
 
     desired: List[Dict[str, Any]] = []
@@ -715,6 +719,75 @@ def build_desired_events(
             fuzzy_threshold=fuzzy_threshold,
             desired=desired,
         )
+
+        if notice_days_before > 0:
+            notice_date_obj = due_date_obj - dt.timedelta(days=notice_days_before)
+            if ext_id:
+                notice_sync_id = f"{source}:assignment-notice:{ext_slug}"
+                notice_stable = True
+            elif url_id:
+                notice_sync_id = f"{source}:assignment-notice:{url_id}"
+                notice_stable = True
+            else:
+                notice_sync_id = (
+                    f"{source}:assignment-notice:"
+                    f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title))}"
+                )
+                notice_stable = False
+            # Skip notices already in the past. For submitted assignments,
+            # only update a notice that already exists (marking it submitted)
+            # instead of creating a new one.
+            if notice_date_obj >= collected_dt.date() and (
+                not window_start or notice_date_obj >= window_start
+            ) and (not submitted or notice_sync_id in existing_index):
+                notice_summary = (
+                    f"{status_prefix}[告知・{notice_days_before}日前]{tag} {subj_part}{clean_title}"
+                    f"（{due_date_obj.isoformat()}締切）"
+                )
+                notice_body = [
+                    f"取得元: {'Classi' if source == 'classi' else 'ロイロノート' if source == 'loilo' else source}",
+                    f"教科: {subject or '未指定'}",
+                    f"提出状況: {'提出済' if submitted else '未提出'}",
+                    f"提出期限: {due_date_obj.isoformat()}"
+                    + (f" {due_time[0]:02d}:{due_time[1]:02d}" if due_time else "（終日）"),
+                    f"告知: 締切{notice_days_before}日前",
+                ]
+                if details:
+                    notice_body.append(f"内容: {details}")
+                if url:
+                    notice_body.append(f"URL: {url}")
+                notice_ev = _make_desired_event(
+                    sync_id=notice_sync_id,
+                    summary=notice_summary,
+                    body_lines=notice_body,
+                    all_day=True,
+                    start=notice_date_obj.isoformat(),
+                    end=(notice_date_obj + dt.timedelta(days=1)).isoformat(),
+                    color_id=color_id,
+                    has_stable_id=notice_stable,
+                    source=source,
+                    kind="assignment-notice",
+                    target_date=notice_date_obj.isoformat(),
+                    external_id=ext_slug,
+                )
+                _claim_desired_event(
+                    ev_obj=notice_ev,
+                    fallback_sync_id=(
+                        f"{source}:assignment-notice:"
+                        f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}"
+                    ),
+                    signature=(
+                        "assignment-notice",
+                        notice_date_obj.isoformat(),
+                        _normalize_for_fuzzy(f"{subject} {clean_title}"),
+                    ),
+                    existing_index=existing_index,
+                    claimed_sync_ids=claimed_sync_ids,
+                    claimed_signatures=claimed_signatures,
+                    claimed_external_ids=claimed_external_ids,
+                    fuzzy_threshold=fuzzy_threshold,
+                    desired=desired,
+                )
 
     events = collected.get("events") or []
     for item in events:
