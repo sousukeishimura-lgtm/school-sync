@@ -20,10 +20,10 @@
     "morning_summary": "9",
     "auth_alert": "11"
   },
-  "evening_rollover_hour": 18,
   "max_item_chars": 800,
   "max_ai_items_per_run": 25,
   "max_ai_input_chars": 24000,
+  "max_ai_input_bytes": 80000,
   "parsed_cache_ttl_days": 30,
   "parsed_cache_max_items": 500,
   "subject_aliases": {

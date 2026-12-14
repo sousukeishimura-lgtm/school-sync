@@ -32,6 +32,17 @@ DEFAULT_MAX_AI_ITEMS_PER_RUN = 25
 DEFAULT_MAX_AI_INPUT_CHARS = 24000
 DEFAULT_EVENING_ROLLOVER_HOUR = 18
 
+NON_SUBJECT_SECTIONS = {
+    "home", "notification", "questionnaire", "webtest",
+    "training", "mokuroku", "calendar_todo", "message", "group2_feed",
+}
+
+
+def get_rollover_hour(config: dict[str, Any]) -> int:
+    ms = config.get("morning_summary") if isinstance(config.get("morning_summary"), dict) else {}
+    raw_val = ms.get("evening_rollover_hour", config.get("evening_rollover_hour", DEFAULT_EVENING_ROLLOVER_HOUR))
+    return min(23, max(0, _cfg_int(raw_val, DEFAULT_EVENING_ROLLOVER_HOUR)))
+
 JST = dt.timezone(dt.timedelta(hours=9))
 
 DEFAULT_PERIOD_TIMES: dict[str, tuple[str, str]] = {
@@ -571,6 +582,7 @@ def extract_items_from_raw(
                         "posted_at": "",
                         "external_id": str(sub.get("external_id") or sub.get("id") or ""),
                         "url": str(sub.get("url") or ""),
+                        "submitted": _cfg_bool(sub.get("submitted", False)),
                         "is_ocr_only": False,
                         "ocr_conf": None,
                         "text": f"提出箱: {title} / 締切表記: {stable_note}",
@@ -634,6 +646,7 @@ def extract_items_from_raw(
                             "posted_at": "",
                             "external_id": str(sub.get("external_id") or sub.get("id") or ""),
                             "url": str(sub.get("url") or ""),
+                            "submitted": _cfg_bool(sub.get("submitted", False)),
                             "is_ocr_only": False,
                             "ocr_conf": None,
                             "text": f"提出箱: {title} / 締切表記: {stable_note}",
@@ -792,7 +805,7 @@ def cmd_check_state(args: argparse.Namespace) -> int:
     if not isinstance(config, dict):
         config = {}
 
-    rollover = min(23, max(0, _cfg_int(config.get("evening_rollover_hour", DEFAULT_EVENING_ROLLOVER_HOUR), DEFAULT_EVENING_ROLLOVER_HOUR)))
+    rollover = get_rollover_hour(config)
     now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
     if now.tzinfo is None:
         now = now.replace(tzinfo=JST)
@@ -839,9 +852,12 @@ def cmd_refresh_summary(args: argparse.Namespace) -> int:
     now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
     if now.tzinfo is None:
         now = now.replace(tzinfo=JST)
+    config = load_json_safe(Path(args.config), {}) if args.config else {}
+    if not isinstance(config, dict):
+        config = {}
     col["collected_at"] = now.isoformat()
     col["run_date"] = now.date().isoformat()
-    col["summary_date"] = compute_summary_date(now, DEFAULT_EVENING_ROLLOVER_HOUR)
+    col["summary_date"] = compute_summary_date(now, get_rollover_hour(config))
     atomic_write_json(col_path, col)
     print(json.dumps({"ok": True, "collected_at": col["collected_at"], "run_date": col["run_date"]}, ensure_ascii=False))
     return 0
@@ -946,6 +962,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 "posted_at": item.get("posted_at", ""),
                 "external_id": item.get("external_id", ""),
                 "url": item.get("url", ""),
+                "submitted": bool(item.get("submitted", False)),
                 "is_ocr_only": item["is_ocr_only"],
                 "ocr_conf": item["ocr_conf"],
             }
@@ -1117,7 +1134,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
                 def enrich_assignment(obj: dict[str, Any]) -> dict[str, Any]:
                     details = str(obj.get("details") or obj.get("note") or obj.get("notes") or "").strip()[:1000]
-                    subject = normalize_subject(str(obj.get("subject") or ref_meta.get("subject") or "").strip(), aliases)
+                    raw_ref_subj = str(ref_meta.get("subject") or "").strip()
+                    fallback_subj = "" if raw_ref_subj in NON_SUBJECT_SECTIONS else raw_ref_subj
+                    subject = normalize_subject(str(obj.get("subject") or fallback_subj).strip(), aliases)
                     return {
                         "source": ref_meta["source"],
                         "external_id": str(ref_meta.get("external_id") or ""),
@@ -1125,7 +1144,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
                         "title": _enrich_title(obj.get("title"), subject=subject, strip_subject=True),
                         "due_date": _valid_date_str(obj.get("due_date")),
                         "due_time": _valid_time_str(obj.get("due_time")),
-                        "submitted": _cfg_bool(obj.get("submitted", False)),
+                        "submitted": bool(ref_meta.get("submitted", False)) or _cfg_bool(obj.get("submitted", False)),
                         "url": str(ref_meta.get("url") or ""),
                         "details": details,
                     }
@@ -1167,13 +1186,30 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 raw_assignments = res.get("assignments") or []
                 raw_events = res.get("events") or []
                 raw_notices = res.get("notices") or []
+                has_non_dict = (
+                    any(not isinstance(a, dict) for a in raw_assignments)
+                    or any(not isinstance(e, dict) for e in raw_events)
+                    or any(not isinstance(n, dict) for n in raw_notices)
+                )
                 item_assignments = [enrich_assignment(a) for a in raw_assignments if isinstance(a, dict)]
-                item_events = [enrich_event(e) for e in raw_events if isinstance(e, dict)]
+                enriched_events = [enrich_event(e) for e in raw_events if isinstance(e, dict)]
                 item_notices = [enrich_notice(n) for n in raw_notices if isinstance(n, dict)]
+
+                item_events: list[dict[str, Any]] = []
+                for ev in enriched_events:
+                    if ev["title"] and not ev["date"]:
+                        item_notices.append({
+                            "source": ev["source"],
+                            "title": ev["title"],
+                            "posted_date": str(ref_meta.get("posted_at") or meta.get("run_date") or now.date().isoformat()),
+                            "summary": f"日付未確定: {ev['details']}".strip(": "),
+                            "url": ev["url"],
+                        })
+                    else:
+                        item_events.append(ev)
+
                 invalid = (
-                    len(item_assignments) != len(raw_assignments)
-                    or len(item_events) != len(raw_events)
-                    or len(item_notices) != len(raw_notices)
+                    has_non_dict
                     or any(not a["title"] for a in item_assignments)
                     or any(not e["title"] or not e["date"] for e in item_events)
                     or any(not n["title"] for n in item_notices)
@@ -1257,6 +1293,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ref = sub.add_parser("refresh-summary")
     p_ref.add_argument("--collected", required=True)
+    p_ref.add_argument("--config", default="")
     p_ref.add_argument("--now", default="")
 
     p_prep = sub.add_parser("prepare")

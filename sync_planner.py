@@ -114,8 +114,17 @@ def _build_existing_events_cmd(cal_id: str, time_min: str, time_max: str, backen
 def _extract_existing_events(parsed: Any) -> List[Dict[str, Any]]:
     if isinstance(parsed, list):
         return parsed
-    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
-        return parsed["items"]
+    if isinstance(parsed, dict):
+        if parsed.get("status") == "not_connected" or parsed.get("error"):
+            raise RuntimeError(
+                f"calendar CLI auth/API error in existing_events.json: status={parsed.get('status')} error={parsed.get('error')}"
+            )
+        if isinstance(parsed.get("items"), list):
+            if parsed.get("nextPageToken"):
+                raise RuntimeError(
+                    "existing_events.json truncated (nextPageToken present); aborting sync to prevent duplicates"
+                )
+            return parsed["items"]
     raise ValueError("existing_events.json must contain a JSON array or an object with 'items' array")
 
 
