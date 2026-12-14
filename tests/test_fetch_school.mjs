@@ -44,6 +44,8 @@ const {
   buildProxyConfig,
   buildLaunchOptions,
   sanitizeBrowserEnv,
+  isClassiLoginUrl,
+  isLoiLoLoginUrl,
   shouldIgnoreHttpsErrors,
   startLocalProxyRelay,
 } = require('../fetch_school.js');
@@ -1154,4 +1156,46 @@ test('processPendingOcrJobs tracks avg_confidence across OCR fallback items', as
     recognizeFn: async () => ({ text: `テスト${idx}`, confidence: scores[idx++] }),
   });
   assert.equal(stats.avg_confidence, 85);
+});
+
+test('audit: login URL host allowlist', () => {
+  assert.equal(isClassiLoginUrl('https://evil.example/login'), false);
+  assert.equal(isClassiLoginUrl('https://id.classi.jp/login'), true);
+  assert.equal(isLoiLoLoginUrl('https://accounts.google.com/signin'), false);
+  assert.equal(isLoiLoLoginUrl('https://loilonote.app/login'), true);
+});
+
+test('audit: PII mask space-separated phone and attr boundary tags', () => {
+  assert.equal(maskOcrPii('090 1234 5678'), '[TEL]');
+  assert.ok(!escapeOcrBoundaryTags('<ocr_text attr="x">a</ocr_text>').includes('<ocr_text'));
+});
+
+test('audit: zip only expands body entry', () => {
+  const mkEntry = (name, data) => {
+    const comp = zlib.deflateRawSync(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(comp.length, 18); local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    return { local: Buffer.concat([local, Buffer.from(name), comp]), comp, data, name };
+  };
+  const big = mkEntry('asset.png', Buffer.alloc(5 * 1024 * 1024));
+  const body = mkEntry('body', Buffer.from('{"frames":[]}'));
+  const parts = [big.local, body.local];
+  let offset = 0; const centrals = [];
+  for (const e of [big, body]) {
+    const c = Buffer.alloc(46);
+    c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(8, 10);
+    c.writeUInt32LE(e.comp.length, 20); c.writeUInt32LE(e.data.length, 24);
+    c.writeUInt16LE(e.name.length, 28); c.writeUInt32LE(offset, 42);
+    centrals.push(Buffer.concat([c, Buffer.from(e.name)]));
+    offset += e.local.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(2, 10);
+  eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16);
+  const zip = Buffer.concat([...parts, cd, eocd]);
+  const entries = parseZipEntriesInMemory(zip);
+  assert.deepEqual(entries.map((e) => e.name), ['body']);
 });

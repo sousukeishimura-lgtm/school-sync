@@ -71,7 +71,7 @@ _TIMELINE_DATE_PATTERN = (
 )
 
 TIMELINE_DATE_PREFIX_RE = re.compile(rf"^\s*({_TIMELINE_DATE_PATTERN})")
-TIMELINE_HEADER_RE = re.compile(rf"^\s*{_TIMELINE_DATE_PATTERN}\s*\([^)]*->[^)]*\)\s*")
+TIMELINE_HEADER_RE = re.compile(rf"^\s*{_TIMELINE_DATE_PATTERN}\s*[（(][^）)]*->[^）)]*[）)]\s*")
 
 CLASSI_POST_BOUNDARY_RE = re.compile(
     r"^(?:\d{4}[/年-]\d{1,2}[/月-]\d{1,2}日?(?:\([^)]*\))?(?:\s+\d{1,2}:\d{2})?|"
@@ -110,6 +110,66 @@ def atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
+def _cfg_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _cfg_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return False
+
+
+def _valid_date_str(value: Any) -> str | None:
+    if not value:
+        return None
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", str(value).strip())
+    if not m:
+        return None
+    try:
+        parsed = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    return parsed.isoformat() if 2000 <= parsed.year <= 2100 else None
+
+
+def _valid_time_str(value: Any) -> str | None:
+    if not value:
+        return None
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::\d{2})?$", str(value).strip())
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if hour == 24 and minute == 0:
+        return "23:59"
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return f"{hour:02d}:{minute:02d}"
+    return None
+
+
+def load_json_strict_dict(path: Path) -> dict[str, Any] | None:
+    """Return dict, or None if the file exists but is corrupt/not a dict."""
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        print(f"ERROR: failed to load {path.name} ({type(exc).__name__})", file=sys.stderr)
+        return None
+    if not isinstance(data, dict):
+        print(f"ERROR: {path.name} is not a JSON object", file=sys.stderr)
+        return None
+    return data
+
+
 def load_json_safe(path: Path, default: Any) -> Any:
     if not path.exists():
         return default
@@ -127,9 +187,12 @@ def normalize_for_hash(text: str) -> str:
     return cleaned
 
 
-def compute_item_hash(source: str, subject: str, text: str, external_id: str = "") -> str:
-    payload = f"{source}|{subject}|{external_id}|{normalize_for_hash(text)}"
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+def compute_item_hash(
+    source: str, subject: str, text: str, external_id: str = "", *extra: str
+) -> str:
+    parts = [source, subject, external_id, normalize_for_hash(text), *extra]
+    payload = "\x1f".join(parts)
+    return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
 def smart_trim(text: str, max_chars: int = DEFAULT_MAX_ITEM_CHARS) -> str:
@@ -159,8 +222,20 @@ def smart_trim(text: str, max_chars: int = DEFAULT_MAX_ITEM_CHARS) -> str:
             selected.append(ln)
             total += cost
         elif not selected:
-            selected.append(ln[: max_chars - 6])
+            m = IMPORTANT_LINE_RE.search(ln)
+            if m and m.start() > max_chars // 2:
+                start = max(0, m.start() - (max_chars - 6) // 2)
+                selected.append(ln[start : start + max_chars - 6])
+            else:
+                selected.append(ln[: max_chars - 6])
             break
+        elif IMPORTANT_LINE_RE.search(ln) and total < max_chars - 6:
+            m = IMPORTANT_LINE_RE.search(ln)
+            start = max(0, (m.start() if m else 0) - (max_chars - 6 - total) // 2)
+            piece = ln[start : start + (max_chars - 6 - total)]
+            if piece:
+                selected.append(piece)
+                total += len(piece) + 1
 
     order = {ln: idx for idx, ln in enumerate(lines)}
     selected.sort(key=lambda ln: order.get(ln, 10**9))
@@ -203,14 +278,22 @@ def split_classi_section_text(text: str, max_chunk_chars: int = 1200) -> list[st
                 chunks.append(buf)
                 buf = ""
             sub_buf = ""
-            for ln in blk.splitlines():
+            header = blk.splitlines()[0] if blk.splitlines() and CLASSI_POST_BOUNDARY_RE.match(blk.splitlines()[0]) else ""
+            for raw_ln in blk.splitlines():
+                ln = raw_ln
+                while len(ln) > max_chunk_chars:
+                    if sub_buf:
+                        chunks.append(sub_buf)
+                        sub_buf = ""
+                    chunks.append(((header + "\n") if header and not ln.startswith(header) else "") + ln[:max_chunk_chars])
+                    ln = ln[max_chunk_chars:]
                 if not sub_buf:
                     sub_buf = ln
                 elif len(sub_buf) + 1 + len(ln) <= max_chunk_chars:
                     sub_buf += "\n" + ln
                 else:
                     chunks.append(sub_buf)
-                    sub_buf = ln
+                    sub_buf = ((header + "\n") if header and ln != header else "") + ln
             if sub_buf:
                 chunks.append(sub_buf)
             continue
@@ -234,7 +317,10 @@ def extract_timetable_hint(timetable_path: Path | None, texts: list[str], today:
     if not any(TIMETABLE_TRIGGER_RE.search(t) for t in texts):
         return None
 
-    content = timetable_path.read_text(encoding="utf-8")
+    try:
+        content = timetable_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
     weekday_ja = ["月", "火", "水", "木", "金", "土", "日"]
     target_days = {weekday_ja[today.weekday()], weekday_ja[(today.weekday() + 1) % 7]}
 
@@ -254,9 +340,14 @@ def extract_timetable_hint(timetable_path: Path | None, texts: list[str], today:
 
 def normalize_subject(title: str, aliases: dict[str, str]) -> str:
     out = title
+    if not isinstance(aliases, dict):
+        return out
     for src, dst in aliases.items():
-        if src and src in out:
-            out = out.replace(src, dst)
+        if not src or not isinstance(dst, str):
+            continue
+        # Boundary-aware: 数学II / 英コミII / 関数I must not be rewritten.
+        pattern = re.compile(r"(?<![A-Za-z0-9\u4e00-\u9fff])" + re.escape(str(src)) + r"(?![A-Za-z0-9\u2160-\u2169])")
+        out = pattern.sub(dst, out)
     return out
 
 
@@ -289,7 +380,10 @@ def apply_period_time(item: dict[str, Any], period_times: dict[str, tuple[str, s
     period = item.get("period")
     if period is None:
         return item
-    key = str(period).strip()
+    key = str(period).strip().translate(str.maketrans("１２３４５６７８", "12345678"))
+    key = re.sub(r"限$", "", key)
+    if re.fullmatch(r"\d+\.0", key):
+        key = key[:-2]
     if key in period_times:
         start_t, end_t = period_times[key]
         if not item.get("start_time"):
@@ -311,16 +405,27 @@ def prune_cache(cache: dict[str, Any], now: dt.datetime, ttl_days: int, max_item
             continue
         ts_str = v.get("lastAccessedAt", "")
         try:
-            ts = dt.datetime.fromisoformat(ts_str)
+            ts = dt.datetime.fromisoformat(str(ts_str))
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=JST)
         except Exception:
+            continue  # unparseable timestamp: treat as expired
+        if ts > now:
             ts = now
-        if ts >= cutoff:
+            v["lastAccessedAt"] = now.isoformat()
+        entry_cutoff = now - dt.timedelta(days=min(ttl_days, 3)) if v.get("empty") else cutoff
+        if ts >= entry_cutoff:
             kept[k] = v
 
     if len(kept) > max_items:
-        sorted_keys = sorted(kept.keys(), key=lambda k: kept[k].get("lastAccessedAt", ""))
+        def _ts_of(key: str) -> dt.datetime:
+            try:
+                parsed = dt.datetime.fromisoformat(str(kept[key].get("lastAccessedAt", "")))
+                return parsed if parsed.tzinfo else parsed.replace(tzinfo=JST)
+            except Exception:
+                return dt.datetime.min.replace(tzinfo=JST)
+
+        sorted_keys = sorted(kept.keys(), key=_ts_of)
         for old_k in sorted_keys[: len(kept) - max_items]:
             del kept[old_k]
 
@@ -350,10 +455,18 @@ def _extract_due_from_deadline(
     due_time = sub.get("due_time") or sub.get("deadline_time")
     deadline_raw = str(sub.get("deadline_text") or sub.get("deadline") or "").strip()
 
+    has_relative = any(w in deadline_raw for w in ("今日", "明日", "明後日"))
+    abs_match = re.search(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})", deadline_raw)
+    if has_relative and abs_match and not due_date:
+        # Mixed relative + absolute dates are ambiguous (配布日 vs 締切日):
+        # leave to AI instead of guessing deterministically.
+        return None, None, deadline_raw
     if not due_date and deadline_raw:
-        m = re.search(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})", deadline_raw)
+        m = abs_match
         if m:
-            due_date = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+            due_date = _valid_date_str(f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}")
+            if due_date is None:
+                return None, None, deadline_raw
         elif "明後日" in deadline_raw:
             due_date = (base_date + dt.timedelta(days=2)).isoformat()
         elif "明日" in deadline_raw:
@@ -365,10 +478,23 @@ def _extract_due_from_deadline(
             if md:
                 due_date = _resolve_month_day(int(md.group(1)), int(md.group(2)), base_date)
 
+    if due_date:
+        due_date = _valid_date_str(due_date)
+    if due_time:
+        due_time = _valid_time_str(due_time)
     if not due_time and deadline_raw:
-        tm = re.search(r"(\d{1,2}):(\d{2})", deadline_raw)
-        if tm:
-            due_time = f"{int(tm.group(1)):02d}:{int(tm.group(2)):02d}"
+        times = re.findall(r"(\d{1,2}):(\d{2})", deadline_raw)
+        hour_only = re.findall(r"(\d{1,2})時(?:(\d{1,2})分)?", deadline_raw)
+        candidates = [f"{int(h):02d}:{int(mi):02d}" for h, mi in times]
+        candidates += [f"{int(h):02d}:{int(mi or 0):02d}" for h, mi in hour_only]
+        candidates = [c for c in dict.fromkeys(candidates) if _valid_time_str(c)]
+        ctx = re.search(r"(\d{1,2}):(\d{2})\s*(?:まで|締切|期限)", deadline_raw) or re.search(
+            r"(?:締切|期限)[^\d]{0,6}(\d{1,2}):(\d{2})", deadline_raw
+        )
+        if ctx:
+            due_time = _valid_time_str(f"{int(ctx.group(1)):02d}:{int(ctx.group(2)):02d}")
+        elif len(candidates) == 1:
+            due_time = candidates[0]
 
     if due_date and any(w in deadline_raw for w in ("今日", "明日", "明後日")):
         stable_note = f"{due_date} {due_time}".strip() if due_time else due_date
@@ -389,15 +515,12 @@ def _parse_timeline_entry_str(entry: str) -> tuple[str, bool, int | None]:
     if not ocr_matches:
         return posted_at, False, None
 
-    ocr_conf: int | None = None
-    for m in ocr_matches:
-        conf_str = m.group(1)
-        if conf_str and conf_str.isdigit():
-            ocr_conf = int(conf_str)
-            break
+    confs = [int(m.group(1)) for m in ocr_matches if m.group(1) and m.group(1).isdigit()]
+    ocr_conf = min(confs) if confs else None
 
     without_ocr = OCR_BLOCK_RE.sub("", text).strip()
     without_header = TIMELINE_HEADER_RE.sub("", without_ocr).strip()
+    without_header = TIMELINE_DATE_PREFIX_RE.sub("", without_header).strip()
     substantial_body = re.sub(r"[\s:：・\-/()（）]+", "", without_header)
     is_ocr_only = not bool(substantial_body)
     return posted_at, is_ocr_only, ocr_conf
@@ -435,7 +558,7 @@ def extract_items_from_raw(
                         "title": full_title,
                         "due_date": due_date,
                         "due_time": due_time,
-                        "submitted": bool(sub.get("submitted", False)),
+                        "submitted": _cfg_bool(sub.get("submitted", False)),
                         "url": str(sub.get("url") or ""),
                         "details": stable_note,
                     }
@@ -498,7 +621,7 @@ def extract_items_from_raw(
                             "title": full_title,
                             "due_date": due_date,
                             "due_time": due_time,
-                            "submitted": bool(sub.get("submitted", False)),
+                            "submitted": _cfg_bool(sub.get("submitted", False)),
                             "url": str(sub.get("url") or ""),
                             "details": stable_note,
                         }
@@ -526,10 +649,12 @@ def extract_items_from_raw(
                 is_ocr_only = (not bool(body)) and bool(ocr)
                 parts = []
                 if body:
-                    parts.append(f"<card_text>{body}</card_text>")
+                    safe_body = body.replace("</card_text>", "<\\/card_text>").replace("</ocr_text>", "<\\/ocr_text>")
+                    parts.append(f"<card_text>{safe_body}</card_text>")
                 if ocr:
+                    safe_ocr = ocr.replace("</ocr_text>", "<\\/ocr_text>").replace("</card_text>", "<\\/card_text>")
                     conf_label = f" (conf:{ocr_conf})" if ocr_conf is not None else ""
-                    parts.append(f"[画像OCR{conf_label}: <ocr_text>{ocr}</ocr_text>]")
+                    parts.append(f"[画像OCR{conf_label}: <ocr_text>{safe_ocr}</ocr_text>]")
                 combined = "\n".join(parts).strip()
                 if combined:
                     unstructured_items.append(
@@ -589,7 +714,7 @@ def extract_items_from_raw(
                                     "source": f"classi_{sec_name}",
                                     "subject": sec_name,
                                     "posted_at": "",
-                                    "external_id": f"{sec_name}_{idx}",
+                                    "external_id": "",
                                     "url": "",
                                     "is_ocr_only": False,
                                     "ocr_conf": None,
@@ -599,7 +724,7 @@ def extract_items_from_raw(
                         elif isinstance(entry, dict):
                             title = str(entry.get("title") or "").strip()
                             body = str(entry.get("body") or entry.get("text") or "").strip()
-                            due_date = entry.get("due_date")
+                            due_date = _valid_date_str(entry.get("due_date"))
                             if sec_name in ("webtest", "questionnaire", "calendar_todo") and title and due_date:
                                 bypassed_assignments.append(
                                     {
@@ -608,8 +733,8 @@ def extract_items_from_raw(
                                         "subject": sec_name,
                                         "title": f"[Classi] {title}",
                                         "due_date": str(due_date),
-                                        "due_time": entry.get("due_time"),
-                                        "submitted": bool(entry.get("submitted", False)),
+                                        "due_time": _valid_time_str(entry.get("due_time")),
+                                        "submitted": _cfg_bool(entry.get("submitted", False)),
                                         "url": str(entry.get("url") or ""),
                                         "details": body[:200],
                                     }
@@ -630,7 +755,15 @@ def extract_items_from_raw(
                                     }
                                 )
 
-    return bypassed_assignments, unstructured_items
+    seen_bypass: set[tuple[str, ...]] = set()
+    uniq_bypass: list[dict[str, Any]] = []
+    for a in bypassed_assignments:
+        key = (a.get("source", ""), a.get("external_id", ""), a.get("title", ""), str(a.get("due_date", "")))
+        if key in seen_bypass:
+            continue
+        seen_bypass.add(key)
+        uniq_bypass.append(a)
+    return uniq_bypass, unstructured_items
 
 
 def parse_ai_json_text(raw_text: str) -> dict[str, Any]:
@@ -652,8 +785,14 @@ def cmd_check_state(args: argparse.Namespace) -> int:
     raw = load_json_safe(Path(args.raw), {})
     last_state = load_json_safe(Path(args.last_state), {})
     config = load_json_safe(Path(args.config), {})
+    if not isinstance(raw, dict):
+        raw = {}
+    if not isinstance(last_state, dict):
+        last_state = {}
+    if not isinstance(config, dict):
+        config = {}
 
-    rollover = int(config.get("evening_rollover_hour", DEFAULT_EVENING_ROLLOVER_HOUR))
+    rollover = min(23, max(0, _cfg_int(config.get("evening_rollover_hour", DEFAULT_EVENING_ROLLOVER_HOUR), DEFAULT_EVENING_ROLLOVER_HOUR)))
     now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
     if now.tzinfo is None:
         now = now.replace(tzinfo=JST)
@@ -663,8 +802,8 @@ def cmd_check_state(args: argparse.Namespace) -> int:
     prev_hash = str(last_state.get("content_hash") or "")
     prev_summary_date = str(last_state.get("summary_date") or "")
 
-    classi_ok = isinstance(raw.get("classi"), dict) and raw["classi"].get("status") == "ok"
-    loilo_ok = isinstance(raw.get("loilo"), dict) and raw["loilo"].get("status") == "ok"
+    classi_ok = isinstance(raw.get("classi"), dict) and raw["classi"].get("status", "ok") == "ok"
+    loilo_ok = isinstance(raw.get("loilo"), dict) and raw["loilo"].get("status", "ok") == "ok"
     both_ok = classi_ok and loilo_ok
 
     if args.force:
@@ -702,25 +841,33 @@ def cmd_refresh_summary(args: argparse.Namespace) -> int:
         now = now.replace(tzinfo=JST)
     col["collected_at"] = now.isoformat()
     col["run_date"] = now.date().isoformat()
+    col["summary_date"] = compute_summary_date(now, DEFAULT_EVENING_ROLLOVER_HOUR)
     atomic_write_json(col_path, col)
     print(json.dumps({"ok": True, "collected_at": col["collected_at"], "run_date": col["run_date"]}, ensure_ascii=False))
     return 0
 
 
 def cmd_prepare(args: argparse.Namespace) -> int:
-    raw = load_json_safe(Path(args.raw), {})
+    raw = load_json_strict_dict(Path(args.raw))
+    if raw is None:
+        return 1
     config = load_json_safe(Path(args.config), {})
+    if not isinstance(config, dict):
+        config = {}
     cache_path = Path(args.cache)
     now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
     if now.tzinfo is None:
         now = now.replace(tzinfo=JST)
 
-    ttl_days = int(config.get("parsed_cache_ttl_days", DEFAULT_CACHE_TTL_DAYS))
-    max_items = int(config.get("parsed_cache_max_items", DEFAULT_CACHE_MAX_ITEMS))
-    max_chars = int(config.get("max_item_chars", DEFAULT_MAX_ITEM_CHARS))
-    max_ai_items = int(config.get("max_ai_items_per_run", DEFAULT_MAX_AI_ITEMS_PER_RUN))
-    max_ai_input_chars = int(config.get("max_ai_input_chars", DEFAULT_MAX_AI_INPUT_CHARS))
-    aliases = config.get("subject_aliases") or {}
+    ttl_days = max(1, _cfg_int(config.get("parsed_cache_ttl_days", DEFAULT_CACHE_TTL_DAYS), DEFAULT_CACHE_TTL_DAYS))
+    max_items = max(1, _cfg_int(config.get("parsed_cache_max_items", DEFAULT_CACHE_MAX_ITEMS), DEFAULT_CACHE_MAX_ITEMS))
+    max_chars = min(4000, max(100, _cfg_int(config.get("max_item_chars", DEFAULT_MAX_ITEM_CHARS), DEFAULT_MAX_ITEM_CHARS)))
+    max_ai_items = _cfg_int(config.get("max_ai_items_per_run", DEFAULT_MAX_AI_ITEMS_PER_RUN), DEFAULT_MAX_AI_ITEMS_PER_RUN)
+    max_ai_input_chars = max(1000, _cfg_int(config.get("max_ai_input_chars", DEFAULT_MAX_AI_INPUT_CHARS), DEFAULT_MAX_AI_INPUT_CHARS))
+    aliases = config.get("subject_aliases") if isinstance(config.get("subject_aliases"), dict) else {}
+    config_fingerprint = hashlib.sha256(
+        json.dumps({"aliases": aliases, "max_chars": max_chars}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:8]
 
     run_date_str = str(raw.get("run_date") or now.date().isoformat())
     try:
@@ -728,7 +875,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     except ValueError:
         base_date = now.date()
 
-    cache = prune_cache(load_json_safe(cache_path, {}), now, ttl_days, max_items)
+    loaded_cache = load_json_safe(cache_path, {})
+    cache = prune_cache(loaded_cache if isinstance(loaded_cache, dict) else {}, now, ttl_days, max_items)
     entries = cache["entries"]
 
     bypassed_assignments, unstructured_items = extract_items_from_raw(raw, base_date=base_date, aliases=aliases)
@@ -743,21 +891,39 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     ai_chars_budget = 0
     batch_truncated = False
 
+    seen_hashes: set[str] = set()
     for item in unstructured_items:
         item_hash = compute_item_hash(
-            item["source"], item["subject"], item["text"], item.get("external_id", "")
+            item["source"], item["subject"], item["text"], item.get("external_id", ""),
+            str(item.get("posted_at", "")), str(item.get("url", "")),
+            str(item.get("submitted", "")), config_fingerprint,
         )
+        if item_hash in seen_hashes:
+            continue
+        seen_hashes.add(item_hash)
         if item_hash in entries:
             cached_count += 1
             entry = entries[item_hash]
-            entry["lastAccessedAt"] = now.isoformat()
-            cached_assignments.extend(entry.get("assignments", []))
-            cached_events.extend(entry.get("events", []))
-            cached_notices.extend(entry.get("notices", []))
+            if not entry.get("empty"):
+                entry["lastAccessedAt"] = now.isoformat()
+            for key, sink in (
+                ("assignments", cached_assignments),
+                ("events", cached_events),
+                ("notices", cached_notices),
+            ):
+                vals = entry.get(key)
+                if isinstance(vals, list):
+                    sink.extend(v for v in vals if isinstance(v, dict))
         else:
             trimmed = smart_trim(item["text"], max_chars=max_chars)
-            est_chars = len(trimmed) + 160
-            if len(ai_items) >= max_ai_items or (ai_items and ai_chars_budget + est_chars > max_ai_input_chars):
+            est_chars = (
+                len(json.dumps(trimmed, ensure_ascii=False))
+                + len(item.get("subject", ""))
+                + len(item.get("source", ""))
+                + len(str(item.get("posted_at", "")))
+                + 220
+            )
+            if max_ai_items <= 0 or len(ai_items) >= max_ai_items or (ai_items and ai_chars_budget + est_chars > max_ai_input_chars):
                 batch_truncated = True
                 continue
             ref_id = len(ai_items) + 1
@@ -831,13 +997,23 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         atomic_write_json(Path(args.out_input), ai_payload)
         ai_input_chars = len(json.dumps(ai_payload, ensure_ascii=False))
     else:
+        bypass_notices = list(cached_notices)
+        if batch_truncated:
+            bypass_notices.insert(0, {
+                "source": "system",
+                "title": "AI解析一部保留（次回自動再試行）",
+                "posted_date": run_date_str,
+                "summary": "バッチ上限のため一部項目を次回へ保留",
+                "url": "",
+            })
         collected = {
             "collected_at": now.isoformat(),
             "run_date": run_date_str,
             "sources": sources_obj,
+            "ai_partial_failure": batch_truncated,
             "assignments": bypassed_assignments + cached_assignments,
             "events": cached_events,
-            "notices": cached_notices[:10],
+            "notices": bypass_notices[:10],
         }
         atomic_write_json(Path(args.out_collected), collected)
         print(
@@ -864,22 +1040,27 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
-    meta = load_json_safe(Path(args.meta), {})
+    meta = load_json_strict_dict(Path(args.meta))
+    if meta is None:
+        return 1
     config = load_json_safe(Path(args.config), {})
+    if not isinstance(config, dict):
+        config = {}
     cache_path = Path(args.cache)
     now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
     if now.tzinfo is None:
         now = now.replace(tzinfo=JST)
 
-    ttl_days = int(config.get("parsed_cache_ttl_days", DEFAULT_CACHE_TTL_DAYS))
-    max_items = int(config.get("parsed_cache_max_items", DEFAULT_CACHE_MAX_ITEMS))
-    aliases = config.get("subject_aliases") or {}
+    ttl_days = max(1, _cfg_int(config.get("parsed_cache_ttl_days", DEFAULT_CACHE_TTL_DAYS), DEFAULT_CACHE_TTL_DAYS))
+    max_items = max(1, _cfg_int(config.get("parsed_cache_max_items", DEFAULT_CACHE_MAX_ITEMS), DEFAULT_CACHE_MAX_ITEMS))
+    aliases = config.get("subject_aliases") if isinstance(config.get("subject_aliases"), dict) else {}
     period_times = {**DEFAULT_PERIOD_TIMES}
-    for k, v in (config.get("period_times") or {}).items():
+    for k, v in (config.get("period_times") if isinstance(config.get("period_times"), dict) else {}).items():
         if isinstance(v, list) and len(v) == 2:
             period_times[str(k)] = (str(v[0]), str(v[1]))
 
-    cache = prune_cache(load_json_safe(cache_path, {}), now, ttl_days, max_items)
+    loaded_cache = load_json_safe(cache_path, {})
+    cache = prune_cache(loaded_cache if isinstance(loaded_cache, dict) else {}, now, ttl_days, max_items)
     entries = cache["entries"]
 
     new_assignments: list[dict[str, Any]] = []
@@ -912,7 +1093,14 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     continue
                 ref_key = str(res.get("ref_id", ""))
                 ref_meta = ref_map.get(ref_key)
-                if not ref_meta:
+                if not ref_meta or ref_key in processed_refs:
+                    continue
+                if any(
+                    res.get(k) is not None and not isinstance(res.get(k), list)
+                    for k in ("assignments", "events", "notices")
+                ):
+                    # Type-broken AI output: do not negative-cache it.
+                    ai_partial_failure = True
                     continue
                 processed_refs.add(ref_key)
 
@@ -928,34 +1116,34 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     return title
 
                 def enrich_assignment(obj: dict[str, Any]) -> dict[str, Any]:
-                    details = str(obj.get("details") or obj.get("note") or obj.get("notes") or "").strip()
+                    details = str(obj.get("details") or obj.get("note") or obj.get("notes") or "").strip()[:1000]
                     subject = normalize_subject(str(obj.get("subject") or ref_meta.get("subject") or "").strip(), aliases)
                     return {
                         "source": ref_meta["source"],
-                        "external_id": str(obj.get("external_id") or ref_meta.get("external_id") or ""),
+                        "external_id": str(ref_meta.get("external_id") or ""),
                         "subject": subject,
                         "title": _enrich_title(obj.get("title"), subject=subject, strip_subject=True),
-                        "due_date": obj.get("due_date"),
-                        "due_time": obj.get("due_time"),
-                        "submitted": bool(obj.get("submitted", False)),
-                        "url": str(obj.get("url") or ref_meta.get("url") or ""),
+                        "due_date": _valid_date_str(obj.get("due_date")),
+                        "due_time": _valid_time_str(obj.get("due_time")),
+                        "submitted": _cfg_bool(obj.get("submitted", False)),
+                        "url": str(ref_meta.get("url") or ""),
                         "details": details,
                     }
 
                 def enrich_event(obj: dict[str, Any]) -> dict[str, Any]:
                     tmp = apply_period_time(dict(obj), period_times)
-                    details = str(tmp.get("details") or tmp.get("note") or tmp.get("notes") or "").strip()
+                    details = str(tmp.get("details") or tmp.get("note") or tmp.get("notes") or "").strip()[:1000]
                     subject = normalize_subject(str(ref_meta.get("subject") or "").strip(), aliases)
                     return {
                         "source": ref_meta["source"],
-                        "external_id": str(tmp.get("external_id") or ref_meta.get("external_id") or ""),
+                        "external_id": str(ref_meta.get("external_id") or ""),
                         "category": str(tmp.get("category") or "学校情報"),
                         "title": _enrich_title(tmp.get("title"), subject=subject, strip_subject=False),
-                        "date": tmp.get("date"),
-                        "end_date": tmp.get("end_date"),
-                        "start_time": tmp.get("start_time"),
-                        "end_time": tmp.get("end_time"),
-                        "url": str(tmp.get("url") or ref_meta.get("url") or ""),
+                        "date": _valid_date_str(tmp.get("date")),
+                        "end_date": _valid_date_str(tmp.get("end_date")),
+                        "start_time": _valid_time_str(tmp.get("start_time")),
+                        "end_time": _valid_time_str(tmp.get("end_time")),
+                        "url": str(ref_meta.get("url") or ""),
                         "details": details,
                     }
 
@@ -973,16 +1161,32 @@ def cmd_merge(args: argparse.Namespace) -> int:
                         "title": _enrich_title(obj.get("title"), subject=subject, strip_subject=False),
                         "posted_date": posted_date,
                         "summary": summary,
-                        "url": str(obj.get("url") or ref_meta.get("url") or ""),
+                        "url": str(ref_meta.get("url") or ""),
                     }
 
-                item_assignments = [enrich_assignment(a) for a in (res.get("assignments") or []) if isinstance(a, dict)]
-                item_events = [enrich_event(e) for e in (res.get("events") or []) if isinstance(e, dict)]
-                item_notices = [enrich_notice(n) for n in (res.get("notices") or []) if isinstance(n, dict)]
+                raw_assignments = res.get("assignments") or []
+                raw_events = res.get("events") or []
+                raw_notices = res.get("notices") or []
+                item_assignments = [enrich_assignment(a) for a in raw_assignments if isinstance(a, dict)]
+                item_events = [enrich_event(e) for e in raw_events if isinstance(e, dict)]
+                item_notices = [enrich_notice(n) for n in raw_notices if isinstance(n, dict)]
+                invalid = (
+                    len(item_assignments) != len(raw_assignments)
+                    or len(item_events) != len(raw_events)
+                    or len(item_notices) != len(raw_notices)
+                    or any(not a["title"] for a in item_assignments)
+                    or any(not e["title"] or not e["date"] for e in item_events)
+                    or any(not n["title"] for n in item_notices)
+                )
+                if invalid:
+                    ai_partial_failure = True
+                    processed_refs.discard(ref_key)
+                    continue
 
                 entries[ref_meta["item_hash"]] = {
                     "schemaVersion": SCHEMA_VERSION,
                     "lastAccessedAt": now.isoformat(),
+                    "cachedAt": now.isoformat(),
                     "empty": not (item_assignments or item_events or item_notices),
                     "assignments": item_assignments,
                     "events": item_events,
@@ -995,10 +1199,12 @@ def cmd_merge(args: argparse.Namespace) -> int:
             if len(processed_refs) < len(ref_map):
                 ai_partial_failure = True
 
+    cache = prune_cache(cache, now, ttl_days, max_items)
     atomic_write_json(cache_path, cache)
 
     run_date = str(meta.get("run_date") or now.date().isoformat())
-    all_notices = (meta.get("cached_notices") or []) + new_notices
+    cached_notices_meta = meta.get("cached_notices") if isinstance(meta.get("cached_notices"), list) else []
+    all_notices = new_notices + cached_notices_meta
     if ai_partial_failure:
         all_notices.insert(
             0,
@@ -1016,10 +1222,10 @@ def cmd_merge(args: argparse.Namespace) -> int:
         "run_date": run_date,
         "sources": meta.get("sources") or {},
         "ai_partial_failure": ai_partial_failure,
-        "assignments": (meta.get("bypassed_assignments") or [])
-        + (meta.get("cached_assignments") or [])
+        "assignments": (meta.get("bypassed_assignments") if isinstance(meta.get("bypassed_assignments"), list) else [])
+        + (meta.get("cached_assignments") if isinstance(meta.get("cached_assignments"), list) else [])
         + new_assignments,
-        "events": (meta.get("cached_events") or []) + new_events,
+        "events": (meta.get("cached_events") if isinstance(meta.get("cached_events"), list) else []) + new_events,
         "notices": all_notices[:10],
     }
     atomic_write_json(Path(args.out_collected), collected)

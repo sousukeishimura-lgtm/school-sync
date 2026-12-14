@@ -660,6 +660,47 @@ class TestSyncPlanner(unittest.TestCase):
         # Main assignment events are unaffected.
         self.assertIn("loilo:assignment:box-301", by_id)
 
+    def test_audit_distinct_assignments_not_dropped(self) -> None:
+        collected = {
+            "collected_at": "2026-12-14T07:00:00+09:00", "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {"source": "loilo", "external_id": "box-1", "subject": "数学I", "title": "プリント",
+                 "due_date": "2026-12-20", "due_time": "09:00", "submitted": True},
+                {"source": "classi", "external_id": "box-2", "subject": "数学I", "title": "プリント",
+                 "due_date": "2026-12-20", "due_time": "22:00", "submitted": False},
+                {"source": "loilo", "external_id": "課題", "subject": "国語", "title": "作文",
+                 "due_date": "2026-12-21", "submitted": "false"},
+                {"source": "loilo", "external_id": "テスト", "subject": "国語", "title": "漢字",
+                 "due_date": "2026-12-21", "submitted": False},
+            ],
+            "events": [
+                {"source": "classi", "external_id": "ev-1", "category": "テスト", "title": "確認",
+                 "date": "2026-12-20", "start_time": "09:00"},
+                {"source": "classi", "external_id": "ev-1", "category": "補習", "title": "確認",
+                 "date": "2026-12-21", "start_time": "13:00"},
+            ],
+            "notices": [],
+        }
+        desired = sync_planner.build_desired_events(collected, SAMPLE_CONFIG)
+        assignments = [e for e in desired if e["kind"] == "assignment"]
+        self.assertEqual(len(assignments), 4)
+        self.assertEqual(len([e for e in desired if e["kind"] == "event"]), 2)
+        sakubun = [e for e in assignments if "作文" in e["summary"]][0]
+        self.assertNotIn("[提出済]", sakubun["summary"])
+
+    def test_audit_config_type_guards(self) -> None:
+        cfg = dict(SAMPLE_CONFIG)
+        cfg.update({"sync_window_past_days": None, "fuzzy_dedup_threshold": "abc",
+                    "assignment_notice_days_before": None, "colors": None,
+                    "morning_summary": "x"})
+        win = sync_planner.compute_sync_window(cfg)
+        self.assertIn("summary_date", win)
+        collected = {"collected_at": "2026-12-14T07:00:00+09:00", "run_date": "2026-12-14",
+                     "sources": "ok", "assignments": {}, "events": [], "notices": []}
+        desired = sync_planner.build_desired_events(collected, cfg)
+        self.assertTrue(any(e["kind"] == "summary" for e in desired))
+
 
 if __name__ == "__main__":
     unittest.main()
