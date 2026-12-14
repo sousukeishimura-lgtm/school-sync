@@ -399,6 +399,355 @@ class TestPreProcessor(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(json.loads(collected.read_text(encoding="utf-8")), {"keep": True})
 
+    def test_pr16_low_conf_ocr_null_date_event_demoted_to_notice_and_cached(self) -> None:
+        raw = self.root / "raw.json"
+        raw.write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-14",
+                    "classi": {"status": "ok", "sections": {}},
+                    "loilo": {
+                        "status": "ok",
+                        "active_submissions": [],
+                        "recent_timeline": [
+                            {"course": "数学I", "entries": ["12月14日(月) 09:00 [画像OCR (conf:55): テスト範囲 P10]"]}
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cache = self.root / "cache.json"
+        ai_in = self.root / "ai_in.json"
+        meta = self.root / "meta.json"
+        ai_out = self.root / "ai_out.json"
+        collected = self.root / "collected.json"
+
+        r1 = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+                "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+            ).stdout
+        )
+        self.assertTrue(r1["needs_ai"])
+
+        ai_out.write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "ref_id": 1,
+                            "assignments": [],
+                            "events": [
+                                {
+                                    "category": "テスト",
+                                    "title": "数学小テスト",
+                                    "date": None,
+                                    "end_date": None,
+                                    "start_time": None,
+                                    "end_time": None,
+                                    "period": None,
+                                    "note": "範囲 P10",
+                                }
+                            ],
+                            "notices": [],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        m = json.loads(
+            run_cli(
+                "merge", "--meta", str(meta), "--ai-output", str(ai_out),
+                "--cache", str(cache), "--config", str(self.config), "--out-collected", str(collected),
+            ).stdout
+        )
+        self.assertFalse(m["ai_partial_failure"])
+        col = json.loads(collected.read_text(encoding="utf-8"))
+        self.assertEqual(len(col["events"]), 0)
+        self.assertEqual(len(col["notices"]), 1)
+        self.assertIn("数学小テスト", col["notices"][0]["title"])
+        self.assertIn("日付未確定", col["notices"][0]["summary"])
+
+        # Cached cleanly: second prepare does not re-send to AI.
+        r2 = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+                "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+            ).stdout
+        )
+        self.assertFalse(r2["needs_ai"])
+
+    def test_pr16_group2_feed_assignment_subject_not_section_name(self) -> None:
+        self.config.write_text(json.dumps({"subject_aliases": {"数学I": "数学Ⅰ"}}), encoding="utf-8")
+        raw = self.root / "raw.json"
+        raw.write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-14",
+                    "classi": {
+                        "status": "ok",
+                        "sections": {
+                            "group2_feed": {
+                                "url": "https://platform.classi.jp/group2/",
+                                "text": "数学プリントとアンケートを提出してください。",
+                            }
+                        },
+                    },
+                    "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
+                }
+            ),
+            encoding="utf-8",
+        )
+        cache = self.root / "cache.json"
+        ai_in = self.root / "ai_in.json"
+        meta = self.root / "meta.json"
+        ai_out = self.root / "ai_out.json"
+        collected = self.root / "collected.json"
+
+        run_cli(
+            "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+            "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+        )
+        ai_out.write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "ref_id": 1,
+                            "assignments": [
+                                {"subject": "数学I", "title": "演習プリント", "due_date": "2026-12-18", "due_time": None, "note": ""},
+                                {"subject": None, "title": "進路アンケート", "due_date": "2026-12-19", "due_time": None, "note": ""},
+                            ],
+                            "events": [],
+                            "notices": [],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        run_cli(
+            "merge", "--meta", str(meta), "--ai-output", str(ai_out),
+            "--cache", str(cache), "--config", str(self.config), "--out-collected", str(collected),
+        )
+        col = json.loads(collected.read_text(encoding="utf-8"))
+        self.assertEqual(col["assignments"][0]["subject"], "数学Ⅰ")
+        self.assertEqual(col["assignments"][1]["subject"], "")
+        self.assertNotEqual(col["assignments"][1]["subject"], "group2_feed")
+
+    def test_pr16_loilo_submission_ai_fallback_propagates_submitted_and_cache_key(self) -> None:
+        raw = self.root / "raw.json"
+        cache = self.root / "cache.json"
+        ai_in = self.root / "ai_in.json"
+        meta = self.root / "meta.json"
+        ai_out = self.root / "ai_out.json"
+        collected = self.root / "collected.json"
+
+        def write_raw(submitted_flag: bool) -> None:
+            raw.write_text(
+                json.dumps(
+                    {
+                        "run_date": "2026-12-14",
+                        "classi": {"status": "ok", "sections": {}},
+                        "loilo": {
+                            "status": "ok",
+                            "active_submissions": [
+                                {
+                                    "course": "英語",
+                                    "title": "エッセイ課題",
+                                    "deadline_text": "来週中",
+                                    "external_id": "sub-99",
+                                    "submitted": submitted_flag,
+                                }
+                            ],
+                            "recent_timeline": [],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        write_raw(False)
+        r1 = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+                "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+            ).stdout
+        )
+        self.assertTrue(r1["needs_ai"])
+        ai_out.write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "ref_id": 1,
+                            "assignments": [
+                                {"subject": "英語", "title": "エッセイ課題", "due_date": "2026-12-21", "due_time": None, "note": ""}
+                            ],
+                            "events": [],
+                            "notices": [],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        run_cli(
+            "merge", "--meta", str(meta), "--ai-output", str(ai_out),
+            "--cache", str(cache), "--config", str(self.config), "--out-collected", str(collected),
+        )
+        col1 = json.loads(collected.read_text(encoding="utf-8"))
+        self.assertFalse(col1["assignments"][0]["submitted"])
+
+        # Flip submitted -> True: cache key must change, and merged output must reflect submitted=True
+        write_raw(True)
+        r2 = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+                "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+            ).stdout
+        )
+        self.assertTrue(r2["needs_ai"])
+        run_cli(
+            "merge", "--meta", str(meta), "--ai-output", str(ai_out),
+            "--cache", str(cache), "--config", str(self.config), "--out-collected", str(collected),
+        )
+        col2 = json.loads(collected.read_text(encoding="utf-8"))
+        self.assertTrue(col2["assignments"][0]["submitted"])
+
+    def test_pr16_evening_rollover_hour_unified_across_three_paths(self) -> None:
+        sys.path.insert(0, str(SCRIPT.parent))
+        import sync_planner
+        import datetime as dt
+
+        cfg_data = {
+            "morning_summary": {
+                "enabled": True,
+                "evening_rollover_hour": 15,
+            }
+        }
+        self.config.write_text(json.dumps(cfg_data), encoding="utf-8")
+        now_iso = "2026-12-14T16:00:00+09:00"
+
+        raw = self.root / "raw.json"
+        raw.write_text(
+            json.dumps(
+                {
+                    "content_hash": "h-roll",
+                    "classi": {"status": "ok"},
+                    "loilo": {"status": "ok"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        last = self.root / "last.json"
+        last.write_text(json.dumps({"content_hash": "h-roll", "summary_date": "2026-12-14"}), encoding="utf-8")
+        chk = json.loads(
+            run_cli(
+                "check-state", "--raw", str(raw), "--last-state", str(last),
+                "--config", str(self.config), "--now", now_iso,
+            ).stdout
+        )
+
+        col_path = self.root / "collected.json"
+        col_path.write_text(json.dumps({"run_date": "2026-12-14", "assignments": [], "events": [], "notices": []}), encoding="utf-8")
+        run_cli("refresh-summary", "--collected", str(col_path), "--config", str(self.config), "--now", now_iso)
+        refreshed_summary_date = json.loads(col_path.read_text(encoding="utf-8"))["summary_date"]
+
+        win = sync_planner.compute_sync_window(cfg_data, now_jst=dt.datetime.fromisoformat(now_iso))
+        self.assertEqual(chk["summary_date"], "2026-12-15")
+        self.assertEqual(refreshed_summary_date, "2026-12-15")
+        self.assertEqual(win["summary_date"], "2026-12-15")
+
+    def test_pr16_stage2_force_sync_false_and_batch_truncated_skips_record_synced(self) -> None:
+        import shutil
+        import os
+
+        stage2_src = SCRIPT.parent / "scripts" / "run_stage2_optimized.sh"
+        work_repo = self.root / "repo"
+        (work_repo / "scripts").mkdir(parents=True)
+        (work_repo / "data").mkdir(parents=True)
+        shutil.copy2(SCRIPT, work_repo / "pre_processor.py")
+        shutil.copy2(stage2_src, work_repo / "scripts" / "run_stage2_optimized.sh")
+
+        record_marker = work_repo / "data" / "record_synced_called.txt"
+        stub_planner = work_repo / "sync_planner.py"
+        stub_planner.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "d = Path('data')\n"
+            "if '--help' in args:\n"
+            "    print('stub planner')\n"
+            "elif '--print-window' in args:\n"
+            "    print(json.dumps({'existing_events_cmd': 'printf \"[]\" > data/existing_events.json'}))\n"
+            "elif '--record-synced' in args:\n"
+            "    (d / 'record_synced_called.txt').write_text('yes', encoding='utf-8')\n"
+            "    print('ok')\n"
+            "elif '--print-3lines' in args:\n"
+            "    print('取得: テスト / 新規登録: 0件 / 重複スキップ: 0件\\n主な内容: テスト\\n要確認: なし')\n"
+            "else:\n"
+            "    (d / 'sync_plan.json').write_text('{}', encoding='utf-8')\n"
+            "    (d / 'sync_commands.sh').write_text('#!/usr/bin/env bash\\nexit 0\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: FORCE_SYNC=false with matching hash & summary_date -> noop (exit 0)
+        (work_repo / "config.json").write_text(
+            json.dumps({"morning_summary": {"evening_rollover_hour": 18}, "max_ai_items_per_run": 25}),
+            encoding="utf-8",
+        )
+        (work_repo / "data" / "raw_scrape.json").write_text(
+            json.dumps({"content_hash": "same-hash", "classi": {"status": "ok"}, "loilo": {"status": "ok"}}),
+            encoding="utf-8",
+        )
+        chk_now = json.loads(
+            run_cli(
+                "check-state",
+                "--raw", str(work_repo / "data" / "raw_scrape.json"),
+                "--last-state", str(work_repo / "data" / "last_synced_state.json"),
+                "--config", str(work_repo / "config.json"),
+            ).stdout
+        )
+        (work_repo / "data" / "last_synced_state.json").write_text(
+            json.dumps({"content_hash": "same-hash", "summary_date": chk_now["summary_date"]}),
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env.update({"REPO_DIR": str(work_repo), "FORCE_SYNC": "false", "PYTHON_BIN": sys.executable})
+        p1 = subprocess.run(
+            ["bash", str(work_repo / "scripts" / "run_stage2_optimized.sh")],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p1.returncode, 0, msg=p1.stderr)
+        self.assertIn("mode=noop", p1.stderr)
+
+        # Case 2: max_ai_items_per_run=0 with unprocessed item -> batch_truncated=1 -> --record-synced NOT called
+        (work_repo / "config.json").write_text(
+            json.dumps({"morning_summary": {"evening_rollover_hour": 18}, "max_ai_items_per_run": 0}),
+            encoding="utf-8",
+        )
+        (work_repo / "data" / "raw_scrape.json").write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-14",
+                    "content_hash": "new-hash",
+                    "classi": {"status": "ok", "sections": {"notification": ["未処理のお知らせ"]}},
+                    "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env["FORCE_SYNC"] = "true"
+        p2 = subprocess.run(
+            ["bash", str(work_repo / "scripts" / "run_stage2_optimized.sh")],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p2.returncode, 0, msg=p2.stderr)
+        self.assertFalse(record_marker.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,13 @@ set -euo pipefail
 umask 077
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
-FORCE_SYNC="${FORCE_SYNC:-0}"
+
+# FORCE_SYNC の真偽値文字列・整数を正規化（.env.example の false/true 互換）
+case "$(printf '%s' "${FORCE_SYNC:-0}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes) FORCE_SYNC=1 ;;
+  *)          FORCE_SYNC=0 ;;
+esac
+
 # Pipeline-internal AI is Hydrogen regardless of caller AGY_MODEL (Neon elsewhere).
 AGY_MODEL="${PIPELINE_AGY_MODEL:-gemini-4-hydrogen-medium}"
 
@@ -33,6 +39,8 @@ COLLECTED_FILE="$DATA_DIR/collected.json"
 EXISTING_EVENTS_FILE="$DATA_DIR/existing_events.json"
 SYNC_PLAN_FILE="$DATA_DIR/sync_plan.json"
 SYNC_COMMANDS_FILE="$DATA_DIR/sync_commands.sh"
+CALENDAR_CLI_LOG="$DATA_DIR/calendar_cli.log"
+LAST_3LINES_FILE="${LAST_3LINES_FILE:-$DATA_DIR/last_3lines.txt}"
 PROMPT_FILE="$REPO_DIR/prompt.md"
 
 mkdir -p "$DATA_DIR"
@@ -44,6 +52,29 @@ if command -v timeout >/dev/null 2>&1; then
 elif command -v gtimeout >/dev/null 2>&1; then
   TIMEOUT_ARR=(gtimeout -k 10 330)
 fi
+
+write_3lines() {
+  local content="$1"
+  local tmp="${LAST_3LINES_FILE}.tmp.$$"
+  printf '%s\n' "$content" > "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$LAST_3LINES_FILE"
+  chmod 600 "$LAST_3LINES_FILE"
+  printf '%s\n' "$content"
+}
+
+check_calendar_cli_log() {
+  [ -f "$CALENDAR_CLI_LOG" ] || return 0
+  if grep -qiE 'needs authentication|no credentials found: run gcalendar auth login|"status"[[:space:]]*:[[:space:]]*"not_connected"|insufficientPermissions' "$CALENDAR_CLI_LOG"; then
+    echo "ERROR: Google Calendar auth required (calendar_cli.log)" >&2
+    return 1
+  fi
+  if grep -qiE 'violates the current security policy|(gcalendar|hatch_gws_cli).*(failed|error|denied)' "$CALENDAR_CLI_LOG"; then
+    echo "ERROR: Google Calendar mutation error detected (calendar_cli.log)" >&2
+    return 1
+  fi
+  return 0
+}
 
 ensure_keyring_unlocked() {
   if [ ! -f "$HOME/workspace/school-daily/ensure-keyring.sh" ]; then
@@ -67,7 +98,7 @@ ensure_keyring_unlocked() {
     command -v dbus-send >/dev/null 2>&1 || return 1
     [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 1
     local locked_out=""
-    locked_out="$(dbus-send --session --print-reply \
+    locked_out="$(dbus-send --session --reply-timeout=3000 --print-reply \
       --dest=org.freedesktop.secrets /org/freedesktop/secrets/collection/login \
       org.freedesktop.DBus.Properties.Get \
       string:org.freedesktop.Secret.Collection string:Locked 2>/dev/null || true)"
@@ -106,7 +137,9 @@ ensure_keyring_unlocked() {
 sync_calendar() {
   local should_record="${1:-1}"
 
-  rm -f "$SYNC_PLAN_FILE" "$SYNC_COMMANDS_FILE" "$EXISTING_EVENTS_FILE"
+  rm -f "$SYNC_PLAN_FILE" "$SYNC_COMMANDS_FILE" "$EXISTING_EVENTS_FILE" "$CALENDAR_CLI_LOG"
+  : > "$CALENDAR_CLI_LOG"
+  chmod 600 "$CALENDAR_CLI_LOG"
 
   local window_json=""
   window_json="$("$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --print-window)"
@@ -117,7 +150,12 @@ sync_calendar() {
     return 1
   fi
 
-  bash -c "$existing_cmd"
+  if ! bash -c "$existing_cmd" 2>>"$CALENDAR_CLI_LOG"; then
+    check_calendar_cli_log || true
+    echo "ERROR: existing_events fetch failed" >&2
+    return 1
+  fi
+  check_calendar_cli_log
   if [ ! -f "$EXISTING_EVENTS_FILE" ]; then
     echo "ERROR: existing_events.json was not generated" >&2
     return 1
@@ -136,7 +174,22 @@ sync_calendar() {
     return 1
   fi
   chmod 600 "$SYNC_COMMANDS_FILE"
-  bash "$SYNC_COMMANDS_FILE"
+
+  # PR #17以降は --execute-plan（アクション単位リトライ＆404許容）を優先使用
+  if "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --help 2>&1 | grep -q -- '--execute-plan'; then
+    if ! "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --execute-plan "$SYNC_PLAN_FILE" 2>>"$CALENDAR_CLI_LOG"; then
+      check_calendar_cli_log || true
+      echo "ERROR: calendar plan execution failed" >&2
+      return 1
+    fi
+  else
+    if ! bash "$SYNC_COMMANDS_FILE" 2>>"$CALENDAR_CLI_LOG"; then
+      check_calendar_cli_log || true
+      echo "ERROR: sync_commands.sh failed" >&2
+      return 1
+    fi
+  fi
+  check_calendar_cli_log
 
   if [ "$should_record" -eq 1 ]; then
     if ! "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --record-synced >/dev/null; then
@@ -144,7 +197,9 @@ sync_calendar() {
     fi
   fi
 
-  "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --print-3lines
+  local summary3=""
+  summary3="$("$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --print-3lines)"
+  write_3lines "$summary3"
 }
 
 # 1. 3状態判定 (noop / summary_only / needs_prepare)
@@ -163,13 +218,13 @@ STATE="$("$PYTHON_BIN" -c 'import json,sys; print(json.loads(sys.stdin.read()).g
 
 if [ "$STATE" = "noop" ]; then
   echo "METRICS: mode=noop items_total=0 items_bypassed=0 items_cached=0 items_sent_to_ai=0 ai_input_chars=0 ai_output_chars=0" >&2
-  printf '取得: 変更なし / 新規登録: 0件 / 重複スキップ: 0件\n主な内容: 新規予定なし\n要確認: なし\n'
+  write_3lines $'取得: 変更なし / 新規登録: 0件 / 重複スキップ: 0件\n主な内容: 新規予定なし\n要確認: なし'
   exit 0
 fi
 
 if [ "$STATE" = "summary_only" ] && [ -f "$COLLECTED_FILE" ]; then
   echo "METRICS: mode=summary_only items_total=0 items_bypassed=0 items_cached=0 items_sent_to_ai=0 ai_input_chars=0 ai_output_chars=0" >&2
-  "$PYTHON_BIN" "$REPO_DIR/pre_processor.py" refresh-summary --collected "$COLLECTED_FILE" >/dev/null
+  "$PYTHON_BIN" "$REPO_DIR/pre_processor.py" refresh-summary --collected "$COLLECTED_FILE" --config "$CONFIG_FILE" >/dev/null
   sync_calendar 1
   exit 0
 fi
@@ -191,9 +246,14 @@ fi
 PREP_JSON="$("$PYTHON_BIN" "$REPO_DIR/pre_processor.py" "${PREP_ARGS[@]}")"
 NEEDS_AI="$("$PYTHON_BIN" -c 'import json,sys; print(1 if json.loads(sys.stdin.read()).get("needs_ai") else 0)' <<< "$PREP_JSON")"
 AI_INPUT_CHARS="$("$PYTHON_BIN" -c 'import json,sys; print(int(json.loads(sys.stdin.read()).get("ai_input_chars", 0)))' <<< "$PREP_JSON")"
+BATCH_TRUNCATED="$("$PYTHON_BIN" -c 'import json,sys; print(1 if json.loads(sys.stdin.read()).get("batch_truncated") else 0)' <<< "$PREP_JSON")"
 
 if [ "$NEEDS_AI" -eq 0 ]; then
-  sync_calendar 1
+  if [ "$BATCH_TRUNCATED" -eq 1 ]; then
+    sync_calendar 0
+  else
+    sync_calendar 1
+  fi
   exit 0
 fi
 
@@ -209,10 +269,14 @@ if [ ! -s "$PROMPT_FILE" ] || [ ! -s "$AI_INPUT_FILE" ]; then
   exit 1
 fi
 COMBINED_PROMPT="$(printf '%s\n\n# 入力 JSON\n%s\n' "$(cat "$PROMPT_FILE")" "$(cat "$AI_INPUT_FILE")")"
+COMBINED_BYTES="$(printf '%s' "$COMBINED_PROMPT" | LC_ALL=C wc -c | tr -d ' ')"
 rm -f "$AI_OUTPUT_FILE"
 
 AI_FAILED=0
 if [ "$KEYRING_OK" -eq 0 ]; then
+  AI_FAILED=1
+elif [ "$COMBINED_BYTES" -gt 110000 ]; then
+  echo "WARN: COMBINED_PROMPT exceeds safe MAX_ARG_STRLEN margin (${COMBINED_BYTES} bytes); falling back to partial sync" >&2
   AI_FAILED=1
 elif [ "${#TIMEOUT_ARR[@]}" -gt 0 ]; then
   if ! "${TIMEOUT_ARR[@]}" agy -p "$COMBINED_PROMPT" --print-timeout 300s --model "$AGY_MODEL" > "$AI_OUTPUT_FILE"; then
@@ -253,7 +317,7 @@ MERGE_JSON="$("$PYTHON_BIN" "$REPO_DIR/pre_processor.py" merge \
   --ai-input-chars "$AI_INPUT_CHARS")"
 AI_PARTIAL_FAILURE="$("$PYTHON_BIN" -c 'import json,sys; print(1 if json.loads(sys.stdin.read()).get("ai_partial_failure") else 0)' <<< "$MERGE_JSON")"
 
-if [ "$AI_PARTIAL_FAILURE" -eq 1 ]; then
+if [ "$AI_PARTIAL_FAILURE" -eq 1 ] || [ "$BATCH_TRUNCATED" -eq 1 ]; then
   sync_calendar 0
 else
   sync_calendar 1

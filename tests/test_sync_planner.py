@@ -701,6 +701,15 @@ class TestSyncPlanner(unittest.TestCase):
         desired = sync_planner.build_desired_events(collected, cfg)
         self.assertTrue(any(e["kind"] == "summary" for e in desired))
 
+    def test_pr16_extract_existing_events_rejects_auth_error_and_pagination(self) -> None:
+        with self.assertRaises(RuntimeError):
+            sync_planner._extract_existing_events({"status": "not_connected", "items": []})
+        with self.assertRaises(RuntimeError):
+            sync_planner._extract_existing_events({"error": "invalid_grant"})
+        with self.assertRaises(RuntimeError):
+            sync_planner._extract_existing_events({"items": [{"id": "1"}], "nextPageToken": "tok-2"})
+        self.assertEqual(sync_planner._extract_existing_events({"items": [{"id": "1"}]}), [{"id": "1"}])
+
 
 if __name__ == "__main__":
     unittest.main()

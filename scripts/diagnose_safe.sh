@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DATA_DIR="$REPO_DIR/data"
+LOG_DIR="$REPO_DIR/logs"
+
+echo "=== school-sync safe diagnostics (no PII / no secrets) ==="
+echo "commit: $(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo "perms:"
+for p in "$REPO_DIR/.env" "$REPO_DIR/run_daily.sh" "$REPO_DIR/scripts/run_stage2_optimized.sh" "$DATA_DIR" "$LOG_DIR"; do
+  if [ -e "$p" ]; then
+    mode="$(stat -c '%a' "$p" 2>/dev/null || stat -f '%Lp' "$p" 2>/dev/null || echo '?')"
+    echo "  $(basename "$p"): $mode"
+  else
+    echo "  $(basename "$p"): missing"
+  fi
+done
+
+echo "tools:"
+for cmd in node python3 agy gcalendar dbus-send gnome-keyring-daemon; do
+  echo "  $cmd: $(command -v "$cmd" >/dev/null 2>&1 && echo yes || echo no)"
+done
+echo "  hatch_gws_cli: $([ -x /opt/hatch/bin/hatch_gws_cli ] && echo yes || echo no)"
+
+python3 - "$DATA_DIR" <<'PY'
+import json, sys
+from pathlib import Path
+
+d = Path(sys.argv[1])
+def load(name):
+    p = d / name
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        return {"_error": type(e).__name__}
+
+raw = load("raw_scrape.json")
+if isinstance(raw, dict):
+    c = raw.get("classi") or {}
+    l = raw.get("loilo") or {}
+    secs = c.get("sections") or {}
+    sec_err = sum(1 for v in secs.values() if isinstance(v, dict) and v.get("error"))
+    print(f"raw_scrape: run_date={raw.get('run_date')} classi={c.get('status')} sec_total={len(secs)} sec_err={sec_err} loilo={l.get('status')} courses={len(l.get('visited_courses') or [])} subs={len(l.get('active_submissions') or [])}")
+    ocr = l.get("ocr_stats")
+    if isinstance(ocr, dict):
+        print("ocr_stats:", json.dumps(ocr, ensure_ascii=False, sort_keys=True))
+else:
+    print("raw_scrape: none")
+
+col = load("collected.json")
+if isinstance(col, dict):
+    print(f"collected: run_date={col.get('run_date')} ai_partial_failure={col.get('ai_partial_failure')} assignments={len(col.get('assignments') or [])} events={len(col.get('events') or [])} notices={len(col.get('notices') or [])}")
+
+plan = load("sync_plan.json")
+if isinstance(plan, dict):
+    print("sync_plan:", json.dumps({"backend": plan.get("calendar_cli_backend"), "counts": plan.get("counts")}, ensure_ascii=False))
+
+state = load("last_synced_state.json")
+if isinstance(state, dict):
+    print("last_synced_state:", json.dumps({"summary_date": state.get("summary_date"), "synced_at": state.get("synced_at")}, ensure_ascii=False))
+PY
+
+if [ -f "$LOG_DIR/latest.log" ]; then
+  echo "latest_metrics:"
+  grep -E '^METRICS:' "$LOG_DIR/latest.log" | tail -n 3 || echo "  (none)"
+  echo "latest_error_lines_count: $(grep -ciE '^ERROR:' "$LOG_DIR/latest.log" || true)"
+fi
+ERR_COUNT="$(find "$LOG_DIR" -maxdepth 1 -name 'error_*.log' 2>/dev/null | wc -l | tr -d ' ')"
+echo "error_log_files: ${ERR_COUNT}"

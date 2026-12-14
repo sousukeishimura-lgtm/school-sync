@@ -27,14 +27,16 @@ BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOG_DIR="$BASE_DIR/logs"
 DATA_DIR="$BASE_DIR/data"
 LATEST_LOG="$LOG_DIR/latest.log"
+LAST_3LINES_FILE="$DATA_DIR/last_3lines.txt"
 LOCK_DIR="/tmp/school_sync_$(id -u).lock"
+CURRENT_STAGE="init"
 
 PYTHON_BIN="$(command -v python3 || true)"
 if [ -x /usr/local/bin/python3 ]; then
   PYTHON_BIN="/usr/local/bin/python3"
 fi
 if [ -z "$PYTHON_BIN" ]; then
-  echo "ERROR: python3 が見つかりません。"
+  echo "ERROR: 実行失敗（自宅確認が必要 / stage=init rc=1）"
   exit 1
 fi
 
@@ -65,6 +67,19 @@ echo "$$" > "$LOCK_DIR/pid"
 exec 3>&1
 exec > "$LATEST_LOG" 2>&1
 
+rotate_error_logs() {
+  local keep=5
+  local count=0
+  local f
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    count=$((count + 1))
+    if [ "$count" -gt "$keep" ]; then
+      rm -f "$f" 2>/dev/null || true
+    fi
+  done < <(ls -1t "$LOG_DIR"/error_*.log 2>/dev/null || true)
+}
+
 on_exit() {
   local rc=$?
   if [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
@@ -74,22 +89,24 @@ on_exit() {
   if [ "$rc" -ne 0 ]; then
     cp "$LATEST_LOG" "$LOG_DIR/error_$(date '+%Y%m%d_%H%M%S').log" 2>/dev/null || true
     chmod 600 "$LOG_DIR"/error_*.log 2>/dev/null || true
-    echo "ERROR: 処理が失敗しました（詳細は logs/latest.log を確認）" >&3
+    rotate_error_logs
+    echo "ERROR: 実行失敗（自宅確認が必要 / stage=${CURRENT_STAGE} rc=${rc}）" >&3
   fi
 }
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
 cd "$BASE_DIR"
+rm -f "$LAST_3LINES_FILE"
 
 FORCE_RUN=0
 if [ "${1:-}" = "--force" ]; then
   FORCE_RUN=1
 fi
 
-# .env から非機密の設定（CALENDAR_ID のみ）を安全に参照（認証情報は agy 環境変数へ渡さない）
+# .env から非機密の設定（CALENDAR_ID のみ）を BSD/GNU awk 互換で安全抽出
 if [ -f "$BASE_DIR/.env" ]; then
-  ENV_CAL_ID="$(awk -F= '/^[[:space:]]*CALENDAR_ID=/{sub(/^[^=]*=/, ""); gsub(/^[[:space:]"\x27]+|[[:space:]"\x27\r]+$/, ""); print; exit}' "$BASE_DIR/.env" || true)"
+  ENV_CAL_ID="$(awk -v q="'" -F= '/^[[:space:]]*CALENDAR_ID=/{sub(/^[^=]*=/, ""); gsub("^[[:space:]\"" q "]+|[[:space:]\"" q "\r]+$", ""); print; exit}' "$BASE_DIR/.env" || true)"
   if [ -n "$ENV_CAL_ID" ]; then
     export CALENDAR_ID="$ENV_CAL_ID"
   fi
@@ -101,6 +118,7 @@ if [ -x /usr/bin/caffeinate ]; then
   /usr/bin/caffeinate -i -w "$$" >/dev/null 2>&1 &
 fi
 
+CURRENT_STAGE="network"
 if [ "${WAIT_NETWORK_SEC:-0}" -gt 0 ] 2>/dev/null && command -v curl >/dev/null 2>&1; then
   NET_DEADLINE=$(( $(date +%s) + WAIT_NETWORK_SEC ))
   NET_READY=0
@@ -118,35 +136,35 @@ if [ "${WAIT_NETWORK_SEC:-0}" -gt 0 ] 2>/dev/null && command -v curl >/dev/null 
 fi
 
 # 第1段: .env を読んで情報抽出のみ実施（ID/PWをLLMに渡さない）
+CURRENT_STAGE="fetch"
 if command -v timeout >/dev/null 2>&1; then
   timeout -k 30 1800 node "$BASE_DIR/fetch_school.js" 3>&-
 else
   node "$BASE_DIR/fetch_school.js" 3>&-
 fi
 
-# 第2段: 3状態判定・前処理・単一ターンAI・カレンダー同期
+# 第2段: 3状態判定・前処理・単一ターンAI・カレンダー同期（認証検査・3行生成は内部で完結）
+CURRENT_STAGE="stage2"
 if command -v timeout >/dev/null 2>&1; then
-  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" timeout -k 30 1800 bash scripts/run_stage2_optimized.sh 3>&-
+  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" LAST_3LINES_FILE="$LAST_3LINES_FILE" \
+    timeout -k 30 1800 bash scripts/run_stage2_optimized.sh 3>&-
 else
-  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" bash scripts/run_stage2_optimized.sh 3>&-
+  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" LAST_3LINES_FILE="$LAST_3LINES_FILE" \
+    bash scripts/run_stage2_optimized.sh 3>&-
 fi
 
-if grep -qiE 'needs authentication|no credentials found: run gcalendar auth login|"status":[[:space:]]*"not_connected"|insufficientPermissions' "$LATEST_LOG"; then
-  echo "ERROR: Google Calendar auth required"
-  exit 1
-fi
-
-if grep -qiE 'violates the current security policy|(gcalendar|hatch_gws_cli).*(failed|error|denied)' "$LATEST_LOG"; then
-  echo "ERROR: Google Calendar mutation error detected in log"
-  exit 1
-fi
-
+CURRENT_STAGE="done"
 echo "=== 実行完了: $(date '+%Y-%m-%d %H:%M:%S') ==="
 
-# 空行・コードフェンス・完了時刻行を除いた実質末尾3行だけを FD 3（Muse側標準出力）へ返す
-RESULT="$(grep -vE '^[[:space:]]*$|^```|^=== 実行完了:' "$LATEST_LOG" | tail -n 3 || true)"
-if [ -n "$RESULT" ]; then
-  printf '%s\n' "$RESULT" >&3
+# 3行サマリー専用ファイル（stderr混入なし）を優先して FD 3 へ返す
+if [ -s "$LAST_3LINES_FILE" ]; then
+  chmod 600 "$LAST_3LINES_FILE" 2>/dev/null || true
+  head -n 3 "$LAST_3LINES_FILE" >&3
 else
-  echo "SUCCESS: 完了しましたが要約行が取得できませんでした（logs/latest.logを確認）" >&3
+  RESULT="$(grep -vE '^[[:space:]]*$|^```|^=== 実行完了:' "$LATEST_LOG" | tail -n 3 || true)"
+  if [ -n "$RESULT" ]; then
+    printf '%s\n' "$RESULT" >&3
+  else
+    echo "SUCCESS: 完了しましたが要約行が取得できませんでした（logs/latest.logを確認）" >&3
+  fi
 fi

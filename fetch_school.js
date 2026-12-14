@@ -172,8 +172,9 @@ function parseLoiLoActiveBoxes(subText) {
     const cur = activeLines[i];
     const next = activeLines[i + 1] || '';
     const looksLikeDeadline =
-      /^(今日|明日|明後日|\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日)/.test(next) ||
-      /\d{1,2}:\d{2}/.test(next);
+      /^(?:今日|明日|明後日)(?:\s+\d{1,2}:\d{2}|\s*締切|$)/.test(next) ||
+      /^(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:\([^)]*\))?(?:\s+\d{1,2}:\d{2}|\s*締切|$)/.test(next) ||
+      /^\d{1,2}:\d{2}(?:\s*締切)?$/.test(next);
     if (looksLikeDeadline) {
       boxes.push({ title: cur, deadline_text: next });
       i += 1;
@@ -1399,6 +1400,13 @@ async function fetchClassi(page, creds, smokeOnly) {
           text: (document.body?.innerText || '').slice(0, limit),
         };
       }, maxChars + 1500);
+      if (isClassiLoginUrl(snap.url)) {
+        result.status = 'auth_required';
+        result.logged_in = false;
+        result.final_url = snap.url;
+        result.detail = `Session expired during crawl at ${key}: ${snap.url}`;
+        return result;
+      }
       result.sections[key] = {
         url: snap.url,
         text: cleanClassiText(snap.text).slice(0, maxChars),
@@ -1445,6 +1453,14 @@ async function fetchClassi(page, creds, smokeOnly) {
       { moreText: SELECTORS.CLASSI.MORE_BUTTON_TEXT, linkSelector: SELECTORS.CLASSI.GROUP_LINK }
     );
 
+    if (isClassiLoginUrl(feedData.url)) {
+      result.status = 'auth_required';
+      result.logged_in = false;
+      result.final_url = feedData.url;
+      result.detail = `Session expired during crawl at group2_feed: ${feedData.url}`;
+      return result;
+    }
+
     result.sections.group2_feed = {
       url: feedData.url,
       groups: feedData.groups,
@@ -1453,6 +1469,16 @@ async function fetchClassi(page, creds, smokeOnly) {
     visitedSections.push('校内グループ(新着展開)');
   } catch (err) {
     result.sections.group2_feed = { error: String(err.message || err) };
+  }
+
+  const sectionKeys = Object.keys(result.sections);
+  const errorKeys = sectionKeys.filter((k) => Boolean(result.sections[k] && result.sections[k].error));
+  const criticalKeys = ['notification', 'calendar_todo', 'group2_feed'];
+  const criticalErrors = criticalKeys.filter((k) => Boolean(result.sections[k] && result.sections[k].error));
+  if (criticalErrors.length >= 2 || (sectionKeys.length > 0 && errorKeys.length * 2 >= sectionKeys.length)) {
+    result.status = 'error';
+    result.detail = `主要セクション取得失敗 (${errorKeys.join(', ')})`;
+    return result;
   }
 
   result.detail = `巡回完了: ${visitedSections.join(', ')}`;
@@ -2174,6 +2200,12 @@ function buildLaunchOptions(env = process.env, headless = HEADLESS) {
   return options;
 }
 
+function buildBrowserLaunchOptions(env = process.env, headless = HEADLESS) {
+  const options = buildLaunchOptions(env, headless);
+  options.env = sanitizeBrowserEnv(env);
+  return options;
+}
+
 function buildBasicProxyAuthHeader(username, password) {
   const token = Buffer.from(`${username || ''}:${password || ''}`, 'utf8').toString('base64');
   return `Basic ${token}`;
@@ -2392,7 +2424,7 @@ function startLocalProxyRelay(upstreamProxy) {
 
 async function launchBrowser() {
   const resolved = parseProxyFromEnv(process.env);
-  const baseOptions = { headless: HEADLESS };
+  const baseOptions = { headless: HEADLESS, env: sanitizeBrowserEnv(process.env) };
   let relay = null;
 
   if (resolved) {
@@ -2417,7 +2449,6 @@ async function launchBrowser() {
       baseOptions.proxy = proxy;
     }
 
-    baseOptions.env = sanitizeBrowserEnv(process.env);
     console.error(
       `INFO: proxy enabled (source=${sourceKey}, protocol=${protocol}, host=${new URL(proxy.server).host}, auth=${hasAuth ? 'yes' : 'no'}, relay=${useRelay ? 'yes' : 'no'}, bypass=${proxy.bypass ? 'yes' : 'no'})`
     );
@@ -2659,6 +2690,7 @@ module.exports = {
   navigateSettled,
   buildProxyConfig,
   buildLaunchOptions,
+  buildBrowserLaunchOptions,
   sanitizeBrowserEnv,
   isClassiLoginUrl,
   isLoiLoLoginUrl,

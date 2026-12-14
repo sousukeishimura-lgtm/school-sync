@@ -43,6 +43,7 @@ const {
   navigateSettled,
   buildProxyConfig,
   buildLaunchOptions,
+  buildBrowserLaunchOptions,
   sanitizeBrowserEnv,
   isClassiLoginUrl,
   isLoiLoLoginUrl,
@@ -1198,4 +1199,39 @@ test('audit: zip only expands body entry', () => {
   const zip = Buffer.concat([...parts, cd, eocd]);
   const entries = parseZipEntriesInMemory(zip);
   assert.deepEqual(entries.map((e) => e.name), ['body']);
+});
+
+test('pr16 B-C1: buildBrowserLaunchOptions strips credentials even without proxy', () => {
+  const env = {
+    PATH: '/usr/bin:/bin',
+    CLASSI_ID: 'user-classi',
+    CLASSI_PASS: 'secret-classi',
+    LOILO_ID: 'user-loilo',
+    LOILO_PASS: 'secret-loilo',
+    SAFE_VAR: 'keep-me',
+  };
+  const opts = buildBrowserLaunchOptions(env, true);
+  assert.equal(opts.headless, true);
+  assert.equal(opts.proxy, undefined);
+  assert.equal(opts.env.CLASSI_PASS, undefined);
+  assert.equal(opts.env.LOILO_PASS, undefined);
+  assert.equal(opts.env.CLASSI_ID, undefined);
+  assert.equal(opts.env.LOILO_ID, undefined);
+  assert.equal(opts.env.SAFE_VAR, 'keep-me');
+});
+
+test('pr16 B-H1: parseLoiLoActiveBoxes does not absorb title starting with 今日 as previous deadline', () => {
+  const sub = [
+    '募集中',
+    'ワーク提出',
+    '今日の振り返り',
+    '明日 22:00',
+    '小テスト直し',
+    '12月18日(金) 締切',
+  ].join('\n');
+  assert.deepEqual(parseLoiLoActiveBoxes(sub), [
+    { title: 'ワーク提出', deadline_text: '' },
+    { title: '今日の振り返り', deadline_text: '明日 22:00' },
+    { title: '小テスト直し', deadline_text: '12月18日(金) 締切' },
+  ]);
 });
