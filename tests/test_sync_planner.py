@@ -174,9 +174,12 @@ class TestSyncPlanner(unittest.TestCase):
         }
         plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
         non_summary = [a for a in plan["actions"] if not a["sync_id"].startswith("daily-summary:")]
-        self.assertEqual(len(non_summary), 1)
-        self.assertEqual(non_summary[0]["action"], "update")
-        self.assertEqual(non_summary[0]["event_id"], "orig_kokugo")
+        # Main assignment (fuzzy-matched update) + 3-days-before notice (create).
+        self.assertEqual(len(non_summary), 2)
+        main_acts = [a for a in non_summary if ":assignment:" in a["sync_id"]]
+        self.assertEqual(len(main_acts), 1)
+        self.assertEqual(main_acts[0]["action"], "update")
+        self.assertEqual(main_acts[0]["event_id"], "orig_kokugo")
 
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -185,7 +188,8 @@ class TestSyncPlanner(unittest.TestCase):
             out = sync_planner.format_3lines_summary(d)
             lines = out.splitlines()
             self.assertEqual(len(lines), 3)
-            self.assertTrue(lines[0].startswith("取得: 1件 / 新規登録: 1件(更新1件)"))
+            # Creates: daily summary + 3-days-before notice. Update: main assignment.
+            self.assertTrue(lines[0].startswith("取得: 1件 / 新規登録: 2件(更新1件)"))
             self.assertTrue(lines[1].startswith("主な内容:"))
             self.assertEqual(lines[2], "要確認: なし")
 
@@ -359,8 +363,9 @@ class TestSyncPlanner(unittest.TestCase):
             "notices": [],
         }
         desired = sync_planner.build_desired_events(collected, SAMPLE_CONFIG)
-        # 2 distinct assignments + 2 distinct events (duplicate collapsed) + 1 daily summary = 5
-        self.assertEqual(len(desired), 5)
+        # 2 distinct assignments + their 2 advance notices + 2 distinct
+        # events (duplicate collapsed) + 1 daily summary = 7
+        self.assertEqual(len(desired), 7)
 
         ev0 = desired[0]
         existing = [
@@ -596,6 +601,64 @@ class TestSyncPlanner(unittest.TestCase):
         phys_acts = [a for a in non_summary if "物理" in a["summary"]]
         self.assertEqual(len(phys_acts), 1)
         self.assertEqual(phys_acts[0]["action"], "create")
+
+    def test_assignment_notice_three_days_before(self) -> None:
+        collected = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo",
+                    "external_id": "box-301",
+                    "subject": "数学I",
+                    "title": "練習ドリル2回目",
+                    "due_date": "2026-12-20",
+                    "due_time": "23:59",
+                    "submitted": False,
+                    "url": "",
+                    "details": "",
+                },
+                {
+                    # Notice date (12-13) already past -> no notice event.
+                    "source": "loilo",
+                    "external_id": "box-302",
+                    "subject": "英語",
+                    "title": "ワークブック",
+                    "due_date": "2026-12-16",
+                    "due_time": None,
+                    "submitted": False,
+                    "url": "",
+                    "details": "",
+                },
+                {
+                    # Already submitted and no existing notice -> no notice.
+                    "source": "classi",
+                    "external_id": "hw-303",
+                    "subject": "国語",
+                    "title": "漢字プリント",
+                    "due_date": "2026-12-21",
+                    "due_time": None,
+                    "submitted": True,
+                    "url": "",
+                    "details": "",
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        desired = sync_planner.build_desired_events(collected, SAMPLE_CONFIG)
+        by_id = {ev["sync_id"]: ev for ev in desired}
+        notice = by_id["loilo:assignment-notice:box-301"]
+        self.assertTrue(notice["all_day"])
+        self.assertEqual(notice["start"], "2026-12-17")
+        self.assertEqual(notice["end"], "2026-12-18")
+        self.assertIn("[告知・3日前]", notice["summary"])
+        self.assertIn("2026-12-20締切", notice["summary"])
+        self.assertNotIn("loilo:assignment-notice:box-302", by_id)
+        self.assertNotIn("classi:assignment-notice:hw-303", by_id)
+        # Main assignment events are unaffected.
+        self.assertIn("loilo:assignment:box-301", by_id)
 
 
 if __name__ == "__main__":

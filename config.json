@@ -5,6 +5,7 @@
   "sync_window_future_days": 90,
   "require_stable_id_for_standalone_events": false,
   "fuzzy_dedup_threshold": 0.78,
+  "assignment_notice_days_before": 3,
   "morning_summary": {
     "enabled": true,
     "title_prefix": "【朝の学校まとめ】",
