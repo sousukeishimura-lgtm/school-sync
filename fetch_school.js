@@ -73,23 +73,18 @@ const OCR_LANG_PATH = path.join(
   '4.0.0_best_int'
 );
 const OCR_ENABLED = process.env.LOILO_OCR_ENABLED !== 'false';
-const OCR_MAX_IMAGES_PER_RUN = Math.max(
-  0,
-  Number.isFinite(Number(process.env.LOILO_OCR_MAX_IMAGES))
-    ? Number(process.env.LOILO_OCR_MAX_IMAGES)
-    : 15
-);
-const OCR_MAX_IMAGE_BYTES = Math.max(
-  1024,
-  Number.isFinite(Number(process.env.LOILO_OCR_MAX_BYTES))
-    ? Number(process.env.LOILO_OCR_MAX_BYTES)
-    : 3 * 1024 * 1024
+function envIntClamped(raw, fallback, min, max) {
+  const n = Number(raw);
+  if (raw === undefined || raw === '' || !Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+const OCR_MAX_IMAGES_PER_RUN = envIntClamped(process.env.LOILO_OCR_MAX_IMAGES, 15, 0, 100);
+const OCR_MAX_IMAGE_BYTES = envIntClamped(
+  process.env.LOILO_OCR_MAX_BYTES, 3 * 1024 * 1024, 1024, 10 * 1024 * 1024
 );
 const OCR_MAX_TOTAL_BYTES = Math.max(
   OCR_MAX_IMAGE_BYTES,
-  Number.isFinite(Number(process.env.LOILO_OCR_MAX_TOTAL_BYTES))
-    ? Number(process.env.LOILO_OCR_MAX_TOTAL_BYTES)
-    : 20 * 1024 * 1024
+  envIntClamped(process.env.LOILO_OCR_MAX_TOTAL_BYTES, 20 * 1024 * 1024, 1024, 100 * 1024 * 1024)
 );
 const OCR_MAX_TEXT_CHARS = 800;
 const OCR_CACHE_MAX_ENTRIES = 500;
@@ -242,16 +237,17 @@ function maskOcrPii(text) {
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[EMAIL]')
     .replace(/\+81[\s‐‑‒–—−-]?\d{1,4}[\s‐‑‒–—−-]?\d{1,4}[\s‐‑‒–—−-]?\d{3,4}/g, '[TEL]')
     .replace(/(?<![0-9])0\d{1,4}[‐‑‒–—−-]\d{1,4}[‐‑‒–—−-]\d{3,4}(?![0-9])/g, '[TEL]')
-    .replace(/(?<![0-9])0[789]0\d{8}(?![0-9])/g, '[TEL]');
+    .replace(/(?<![0-9])0[789]0\d{8}(?![0-9])/g, '[TEL]')
+    .replace(/(?<![0-9])0\d{1,4}[ \u3000]\d{1,4}[ \u3000]\d{3,4}(?![0-9])/g, '[TEL]');
 }
 
 function escapeOcrBoundaryTags(text) {
   if (!text) return '';
   return String(text)
-    .replace(/<\s*(\/?)\s*ocr_text\s*>/gi, (_m, slash) =>
+    .replace(/<\s*(\/?)\s*ocr_text(?:\s[^>]*)?>/gi, (_m, slash) =>
       slash ? '&lt;/ocr_text&gt;' : '&lt;ocr_text&gt;'
     )
-    .replace(/<\s*(\/?)\s*card_text\s*>/gi, (_m, slash) =>
+    .replace(/<\s*(\/?)\s*card_text(?:\s[^>]*)?>/gi, (_m, slash) =>
       slash ? '&lt;/card_text&gt;' : '&lt;card_text&gt;'
     );
 }
@@ -303,7 +299,7 @@ function parseZipEntriesInMemory(buf) {
     }
   }
   if (eocd === -1) return entries;
-  const cdCount = buf.readUInt16LE(eocd + 10);
+  const cdCount = Math.min(buf.readUInt16LE(eocd + 10), 200);
   const cdOffset = buf.readUInt32LE(eocd + 16);
   let pos = cdOffset;
   for (let idx = 0; idx < cdCount && pos + 46 <= buf.length; idx++) {
@@ -321,11 +317,15 @@ function parseZipEntriesInMemory(buf) {
     const lExtraLen = buf.readUInt16LE(localOffset + 28);
     const dataStart = localOffset + 30 + lNameLen + lExtraLen;
     if (dataStart + compSize > buf.length) continue;
+    // Only the 'body' entry is ever used; never expand anything else
+    // (zip-bomb guard), and cap the decompressed size.
+    if (name !== 'body') continue;
     const compData = buf.subarray(dataStart, dataStart + compSize);
     let data = null;
     try {
-      if (method === 0) data = compData;
-      else if (method === 8) data = zlib.inflateRawSync(compData);
+      if (method === 0) data = compData.length <= 5 * 1024 * 1024 ? compData : null;
+      else if (method === 8)
+        data = zlib.inflateRawSync(compData, { maxOutputLength: 5 * 1024 * 1024 });
     } catch {
       data = null;
     }
@@ -680,7 +680,33 @@ async function fetchImageBufferInPage(
             if (!resp.ok) {
               return { ok: false, status: resp.status };
             }
-            const ab = await resp.arrayBuffer();
+            const clen = Number(resp.headers.get('content-length') || 0);
+            if (clen > limitBytes) {
+              if (resp.body) resp.body.cancel().catch(() => {});
+              return { ok: false, status: 200, oversized: true, byteLength: clen };
+            }
+            let ab;
+            if (resp.body && resp.body.getReader) {
+              const reader = resp.body.getReader();
+              const chunks = [];
+              let total = 0;
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                total += value.byteLength;
+                if (total > limitBytes) {
+                  await reader.cancel().catch(() => {});
+                  return { ok: false, status: 200, oversized: true, byteLength: total };
+                }
+                chunks.push(value);
+              }
+              const merged = new Uint8Array(total);
+              let off = 0;
+              for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+              ab = merged.buffer;
+            } else {
+              ab = await resp.arrayBuffer();
+            }
             if (ab.byteLength === 0) {
               return { ok: false, status: 200, empty: true };
             }
@@ -702,7 +728,8 @@ async function fetchImageBufferInPage(
       );
 
       if (res && res.oversized) {
-        return Buffer.alloc(res.byteLength);
+        // Small sentinel just over the limit; caller counts it as size-skip.
+        return Buffer.alloc(maxBytes + 1);
       }
       if (res && res.ok && res.base64) {
         return Buffer.from(res.base64, 'base64');
@@ -788,7 +815,33 @@ async function fetchBufferInPageOmitCredentials(
               signal: controller.signal,
             });
             if (!resp.ok) return { ok: false, status: resp.status };
-            const ab = await resp.arrayBuffer();
+            const clen = Number(resp.headers.get('content-length') || 0);
+            if (clen > limitBytes) {
+              if (resp.body) resp.body.cancel().catch(() => {});
+              return { ok: false, status: 200, oversized: true, byteLength: clen };
+            }
+            let ab;
+            if (resp.body && resp.body.getReader) {
+              const reader = resp.body.getReader();
+              const chunks = [];
+              let total = 0;
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                total += value.byteLength;
+                if (total > limitBytes) {
+                  await reader.cancel().catch(() => {});
+                  return { ok: false, status: 200, oversized: true, byteLength: total };
+                }
+                chunks.push(value);
+              }
+              const merged = new Uint8Array(total);
+              let off = 0;
+              for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+              ab = merged.buffer;
+            } else {
+              ab = await resp.arrayBuffer();
+            }
             if (ab.byteLength === 0 || ab.byteLength > limitBytes) {
               return { ok: false, status: resp.status, sizeSkip: true };
             }
@@ -1013,8 +1066,23 @@ function formatSchoolRawText(payload) {
 // ============================================================
 // URL 判定・ブラウザ操作ヘルパー
 // ============================================================
+function urlHost(url) {
+  try {
+    return new URL(url || '').hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+function isClassiHost(url) {
+  const h = urlHost(url);
+  return h === 'classi.jp' || h.endsWith('.classi.jp');
+}
+function isLoiloHost(url) {
+  const h = urlHost(url);
+  return h === 'loilonote.app' || h.endsWith('.loilonote.app') || h === 'loilo.tv' || h.endsWith('.loilo.tv');
+}
 function isClassiLoginUrl(url) {
-  return /^https:\/\/(id|auth)\.classi\.jp\//i.test(url || '') || /\/login\b/i.test(url || '');
+  return isClassiHost(url) && (/^https:\/\/(id|auth)\.classi\.jp\//i.test(url || '') || /\/login\b/i.test(url || ''));
 }
 
 function isClassiAppUrl(url) {
@@ -1022,10 +1090,11 @@ function isClassiAppUrl(url) {
 }
 
 function isLoiLoLoginUrl(url) {
-  return (
-    /loilonote\.app\/login/i.test(url || '') ||
-    /accounts\.google\.com|login\.microsoftonline\.com/i.test(url || '')
-  );
+  return isLoiloHost(url) && /\/login/i.test(url || '');
+}
+function isSsoUrl(url) {
+  const h = urlHost(url);
+  return h === 'accounts.google.com' || h === 'login.microsoftonline.com';
 }
 
 function isLoiLoAppUrl(url) {
@@ -1160,16 +1229,24 @@ async function navigateSettled(page, url, waitMs = 2200, retryDelayMs = 1000) {
 }
 
 function saveStorageStateSecure(context) {
+  const tmpPath = `${STORAGE_STATE_FILE}.tmp-${process.pid}`;
   return context
-    .storageState({ path: STORAGE_STATE_FILE })
+    .storageState({ path: tmpPath })
     .then(() => {
+      fs.chmodSync(tmpPath, 0o600);
+      fs.renameSync(tmpPath, STORAGE_STATE_FILE);
       fs.chmodSync(STORAGE_STATE_FILE, 0o600);
     })
-    .catch(() => {});
+    .catch(() => {
+      try { fs.unlinkSync(tmpPath); } catch {}
+    });
 }
 
 function writeFileSecure(filePath, content) {
-  fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600 });
+  const tmpPath = `${filePath}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+  fs.chmodSync(tmpPath, 0o600);
+  fs.renameSync(tmpPath, filePath);
   fs.chmodSync(filePath, 0o600);
 }
 
@@ -1194,6 +1271,9 @@ async function loginClassiIfNeeded(page, creds) {
     return { loggedIn: false, reason: 'captcha_or_2fa', url: state.url };
   }
 
+  if (!isClassiHost(state.url)) {
+    return { loggedIn: false, reason: 'unexpected_login_host', url: state.url };
+  }
   const hasVisibleUser = state.inputs.some(
     (i) => i.name === 'username' || i.type === 'text' || i.type === 'email'
   );
@@ -1422,7 +1502,8 @@ async function loginLoiloIfNeeded(page, context, creds, options = {}) {
   }
 
   // ロイロ独自 ID/PW が設定されている場合はフォーム自動入力を試行
-  if (creds.loiloId && creds.loiloPass) {
+  // SSO (Google/Microsoft) 等の他ホストには資格情報を入力しない。
+  if (creds.loiloId && creds.loiloPass && isLoiloHost(state.url)) {
     if (!state.inputs.some((i) => i.type === 'password')) {
       await page
         .evaluate((sel) => {
@@ -1610,10 +1691,12 @@ async function fetchLoilo(page, context, creds, options = {}) {
     try {
       if (res.status() !== 200) return;
       const u = res.url();
-      if (!/^https?:\/\//.test(u) || !u.includes('loilonote')) return;
+      if (!/^https?:\/\//.test(u) || !isLoiloHost(u)) return;
       const ct = String(res.headers()['content-type'] || '').toLowerCase();
       if (!ct.startsWith('image/')) return;
       if (courseResponseBytes >= OCR_MAX_TOTAL_BYTES) return;
+      const clen = Number(res.headers()['content-length'] || 0);
+      if (clen > OCR_MAX_IMAGE_BYTES) return;
       const buf = await res.body();
       if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > OCR_MAX_IMAGE_BYTES) return;
       if (courseResponseBytes + buf.length > OCR_MAX_TOTAL_BYTES) return;
@@ -1805,13 +1888,13 @@ async function fetchLoilo(page, context, creds, options = {}) {
               fetchLnfragmentFn: () =>
                 fetchBufferInPageOmitCredentials(
                   page,
-                  `https://n.loilo.tv/api/documents/${docId}?auth_token=${encodeURIComponent(loiloAuthToken)}`,
+                  `https://n.loilo.tv/api/documents/${encodeURIComponent(docId)}?auth_token=${encodeURIComponent(loiloAuthToken)}`,
                   { timeoutMs: 10000, retries: 1, maxBytes: OCR_MAX_IMAGE_BYTES }
                 ),
               fetchPdfFn: async (rid) => {
                 for (const ep of [
-                  `https://n.loilo.tv/api/generic_files/${rid}?auth_token=${encodeURIComponent(loiloAuthToken)}`,
-                  `https://n.loilo.tv/api/documents/${rid}?auth_token=${encodeURIComponent(loiloAuthToken)}`,
+                  `https://n.loilo.tv/api/generic_files/${encodeURIComponent(rid)}?auth_token=${encodeURIComponent(loiloAuthToken)}`,
+                  `https://n.loilo.tv/api/documents/${encodeURIComponent(rid)}?auth_token=${encodeURIComponent(loiloAuthToken)}`,
                 ]) {
                   const b = await fetchBufferInPageOmitCredentials(page, ep, {
                     timeoutMs: 10000,
@@ -1863,6 +1946,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
                   if (Buffer.isBuffer(captured) && captured.length > 0) {
                     return captured;
                   }
+                  if (!isLoiloHost(thumbUrl)) return null;
                   return fetchImageBufferInPage(page, thumbUrl, {
                     timeoutMs: 10000,
                     retries: 1,
@@ -2062,6 +2146,11 @@ function sanitizeBrowserEnv(env = process.env) {
   const cleaned = { ...env };
   for (const key of [...PROXY_ENV_KEYS, 'NO_PROXY', 'no_proxy']) {
     delete cleaned[key];
+  }
+  for (const key of Object.keys(cleaned)) {
+    if (/(_PASS|_PASSWORD|_ID|_TOKEN|_SECRET|API_KEY)$/i.test(key) && /CLASSI|LOILO/i.test(key)) {
+      delete cleaned[key];
+    }
   }
   return cleaned;
 }
@@ -2417,7 +2506,13 @@ async function main() {
     );
   }
   if (fs.existsSync(STORAGE_STATE_FILE)) {
-    contextOptions.storageState = STORAGE_STATE_FILE;
+    try {
+      JSON.parse(fs.readFileSync(STORAGE_STATE_FILE, 'utf8'));
+      contextOptions.storageState = STORAGE_STATE_FILE;
+    } catch {
+      console.error('WARN: storage state corrupt; starting with fresh context');
+      try { fs.renameSync(STORAGE_STATE_FILE, `${STORAGE_STATE_FILE}.corrupt`); } catch {}
+    }
   }
 
   const context = await browser.newContext(contextOptions);
@@ -2452,9 +2547,6 @@ async function main() {
     try {
       loilo = await fetchLoilo(loiloPage, context, creds, { smokeOnly: SMOKE_ONLY });
     } catch (loiloErr) {
-      if (classi.status !== 'ok') {
-        throw loiloErr;
-      }
       const errMsg = String(loiloErr && loiloErr.message ? loiloErr.message : loiloErr);
       console.error(`WARN: fetchLoilo failed after Classi succeeded (${errMsg})`);
       loilo = {
@@ -2516,13 +2608,7 @@ async function main() {
       })
     );
   } catch (err) {
-    const shotPath = path.join(LOG_DIR, 'error_page.png');
-    if (activePage && !activePage.isClosed()) {
-      await activePage.screenshot({ path: shotPath, fullPage: true }).catch(() => {});
-    }
-    if (fs.existsSync(shotPath)) {
-      fs.chmodSync(shotPath, 0o600);
-    }
+    // No error screenshot: images are never written to disk by design.
     console.error(`fetch_school.js: 取得エラー (${err && err.message ? err.message : err})`);
     process.exitCode = 1;
   } finally {
@@ -2574,6 +2660,10 @@ module.exports = {
   buildProxyConfig,
   buildLaunchOptions,
   sanitizeBrowserEnv,
+  isClassiLoginUrl,
+  isLoiLoLoginUrl,
+  isClassiHost,
+  isLoiloHost,
   shouldIgnoreHttpsErrors,
   startLocalProxyRelay,
 };

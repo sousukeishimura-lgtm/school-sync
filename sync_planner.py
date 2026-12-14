@@ -134,6 +134,44 @@ def _norm_text(value: Optional[str]) -> str:
     return re.sub(r"\s+", " ", nfkc.strip())
 
 
+def _cfg_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _cfg_float(value: Any, default: float) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _cfg_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no", ""):
+            return False
+    return default
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else []
+
+
 def _split_subject_and_body_for_fuzzy(title: Optional[str]) -> Tuple[str, str, str]:
     text = _norm_text(title).lower()
     while True:
@@ -194,8 +232,15 @@ def _extract_external_id_from_existing(ev: Dict[str, Any], sync_id: str) -> str:
 
 
 def _slug_id(value: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9._:-]+", "-", _norm_text(value))
-    return cleaned.strip("-")[:80] or "item"
+    raw = _norm_text(value)
+    cleaned = re.sub(r"[^a-zA-Z0-9._:-]+", "-", raw).strip("-")
+    if cleaned == raw and len(cleaned) <= 80:
+        return cleaned or "item"
+    # Slugification lost information (non-ASCII, separators, truncation):
+    # append a short hash of the original so distinct IDs cannot collide.
+    suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    base = cleaned[:71].strip("-") or "item"
+    return f"{base}-{suffix}"
 
 
 def _stable_hash(*parts: str, length: int = 12) -> str:
@@ -206,13 +251,17 @@ def _stable_hash(*parts: str, length: int = 12) -> str:
 def _parse_date(date_str: Optional[str]) -> Optional[dt.date]:
     if not date_str:
         return None
-    m = DATE_YYYYMMDD_RE.match(str(date_str).strip())
+    raw = str(date_str).strip()
+    m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ].*)?$", raw)
     if not m:
         return None
     try:
-        return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        parsed = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
     except ValueError:
         return None
+    if not (2000 <= parsed.year <= 2100):
+        return None
+    return parsed
 
 
 def _parse_datetime_jst(iso_str: Optional[str]) -> Optional[dt.datetime]:
@@ -233,10 +282,12 @@ def _parse_datetime_jst(iso_str: Optional[str]) -> Optional[dt.datetime]:
 def _parse_hhmm(time_str: Optional[str]) -> Optional[Tuple[int, int]]:
     if not time_str:
         return None
-    m = TIME_HHMM_RE.match(str(time_str).strip())
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::\d{2})?$", str(time_str).strip())
     if not m:
         return None
     hour, minute = int(m.group(1)), int(m.group(2))
+    if hour == 24 and minute == 0:
+        return 23, 59
     if 0 <= hour <= 23 and 0 <= minute <= 59:
         return hour, minute
     return None
@@ -253,14 +304,14 @@ def compute_sync_window(config: Dict[str, Any], now_jst: Optional[dt.datetime] =
         else (now_jst.replace(tzinfo=JST) if now_jst else dt.datetime.now(JST))
     )
     today = now.date()
-    past_days = int(config.get("sync_window_past_days", 14))
-    future_days = int(config.get("sync_window_future_days", 90))
+    past_days = min(365, max(0, _cfg_int(config.get("sync_window_past_days", 14), 14)))
+    future_days = min(730, max(1, _cfg_int(config.get("sync_window_future_days", 90), 90)))
 
     start_date = today - dt.timedelta(days=max(0, past_days))
     end_date = today + dt.timedelta(days=max(1, future_days))
 
-    ms_cfg = config.get("morning_summary") or {}
-    rollover_hour = int(ms_cfg.get("evening_rollover_hour", 18))
+    ms_cfg = _as_dict(config.get("morning_summary"))
+    rollover_hour = min(23, max(0, _cfg_int(ms_cfg.get("evening_rollover_hour", config.get("evening_rollover_hour", 18)), 18)))
     summary_date = today + dt.timedelta(days=1) if now.hour >= rollover_hour else today
 
     cal_id = _resolve_calendar_id(config)
@@ -309,7 +360,7 @@ def extract_url_stable_id(url: Optional[str]) -> Optional[str]:
 
 
 def extract_sync_meta(description: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
-    if not description:
+    if not description or not isinstance(description, str):
         return None, None
     id_match = SYNC_ID_RE.search(description)
     hash_match = SYNC_HASH_RE.search(description)
@@ -407,8 +458,8 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
         sync_id, sync_hash = extract_sync_meta(ev.get("description"))
         if not sync_id:
             continue
-        start_obj = ev.get("start") or {}
-        end_obj = ev.get("end") or {}
+        start_obj = _as_dict(ev.get("start"))
+        end_obj = _as_dict(ev.get("end"))
         is_all_day = "date" in start_obj and "dateTime" not in start_obj
         start_val = start_obj.get("date") if is_all_day else start_obj.get("dateTime")
         end_val = end_obj.get("date") if is_all_day else end_obj.get("dateTime")
@@ -433,8 +484,12 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
             "_extra_entries": [],
         }
         if sync_id in indexed:
-            if entry["event_id"]:
-                indexed[sync_id]["_extra_entries"].append(entry)
+            cur = indexed[sync_id]
+            if entry["event_id"] and not cur.get("event_id"):
+                entry["_extra_entries"] = cur.get("_extra_entries", [])
+                indexed[sync_id] = entry
+            elif entry["event_id"]:
+                cur["_extra_entries"].append(entry)
         else:
             indexed[sync_id] = entry
     return indexed
@@ -490,21 +545,25 @@ def _claim_desired_event(
     *,
     ev_obj: Dict[str, Any],
     fallback_sync_id: str,
-    signature: Tuple[str, str, str],
+    signature: Tuple[str, ...],
     existing_index: Dict[str, Dict[str, Any]],
     claimed_sync_ids: set[str],
-    claimed_signatures: set[Tuple[str, str, str]],
-    claimed_external_ids: set[Tuple[str, str]],
+    claimed_signatures: set[Tuple[str, ...]],
+    claimed_external_ids: set[Tuple[str, ...]],
     fuzzy_threshold: float,
     desired: List[Dict[str, Any]],
-) -> None:
+) -> bool:
     """Deduplicate identical items (external_id first) and disambiguate colliding container sync_ids."""
     ext_id = ev_obj.get("external_id") or ""
-    ext_key = (ev_obj["kind"], ext_id) if ext_id else None
+    ext_key = (
+        (ev_obj.get("source", ""), ev_obj["kind"], ext_id, ev_obj.get("target_date", "") if ev_obj["kind"] == "event" else "")
+        if ext_id
+        else None
+    )
     if ext_key and ext_key in claimed_external_ids:
-        return
+        return False
     if signature in claimed_signatures:
-        return
+        return False
     if ev_obj["sync_id"] not in existing_index:
         matched_sid = _find_external_id_existing_match(ev_obj, existing_index, claimed_sync_ids)
         if not matched_sid:
@@ -518,12 +577,13 @@ def _claim_desired_event(
             if matched_sid:
                 ev_obj = _rebind_sync_id(ev_obj, matched_sid)
         if ev_obj["sync_id"] in claimed_sync_ids:
-            return
+            return False
     if ext_key:
         claimed_external_ids.add(ext_key)
     claimed_signatures.add(signature)
     claimed_sync_ids.add(ev_obj["sync_id"])
     desired.append(ev_obj)
+    return True
 
 
 def _fuzzy_pair_score(a: str, b: str) -> float:
@@ -548,7 +608,7 @@ def _find_fuzzy_existing_match(
     if not cand_norm or not cand_date:
         return None
 
-    max_day_delta = 1 if desired_ev.get("kind") == "assignment" else 0
+    max_day_delta = 1 if desired_ev.get("kind") in ("assignment", "assignment-notice") else 0
     best_sid: Optional[str] = None
     best_score = 0.0
 
@@ -564,6 +624,10 @@ def _find_fuzzy_existing_match(
         if not ex_norm:
             continue
 
+        # Titles differing only in numbers (Print60 vs Print61) are
+        # different items, not fuzzy duplicates.
+        if re.findall(r"\d+", cand_norm) != re.findall(r"\d+", ex_norm):
+            continue
         score = _fuzzy_pair_score(cand_norm, ex_norm)
         if (bool(cand_subj) != bool(ex_subj)) or (cand_subj and ex_subj and cand_subj == ex_subj):
             score = max(score, _fuzzy_pair_score(cand_body, ex_body))
@@ -580,7 +644,9 @@ def build_desired_events(
     config: Dict[str, Any],
     existing_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    colors = config.get("colors", {})
+    collected = _as_dict(collected)
+    config = _as_dict(config)
+    colors = _as_dict(config.get("colors"))
     collected_dt = _parse_datetime_jst(collected.get("collected_at"))
     if collected_dt is None:
         rd = _parse_date(collected.get("run_date"))
@@ -595,22 +661,22 @@ def build_desired_events(
     summary_date_obj = _parse_date(window["summary_date"]) or collected_dt.date()
     summary_date = summary_date_obj.isoformat()
 
-    require_stable_id = bool(config.get("require_stable_id_for_standalone_events", False))
-    fuzzy_threshold = float(config.get("fuzzy_dedup_threshold", 0.78))
+    require_stable_id = _cfg_bool(config.get("require_stable_id_for_standalone_events", False))
+    fuzzy_threshold = min(1.0, max(0.5, _cfg_float(config.get("fuzzy_dedup_threshold", 0.78), 0.78)))
     # All-day advance notice for assignments, N days before the due date.
     # 0 (or negative) disables it. Notices whose date has already passed
     # relative to the run date are skipped.
-    notice_days_before = int(config.get("assignment_notice_days_before", 3))
+    notice_days_before = min(60, _cfg_int(config.get("assignment_notice_days_before", 3), 3))
     existing_index = existing_map or {}
 
     desired: List[Dict[str, Any]] = []
     claimed_sync_ids: set[str] = set()
-    claimed_signatures: set[Tuple[str, str, str]] = set()
-    claimed_external_ids: set[Tuple[str, str]] = set()
+    claimed_signatures: set[Tuple[str, ...]] = set()
+    claimed_external_ids: set[Tuple[str, ...]] = set()
     deferred_future_notes: List[str] = []
     demoted_event_notices: List[Dict[str, Any]] = []
 
-    assignments = collected.get("assignments") or []
+    assignments = _as_list(collected.get("assignments"))
     valid_assignments_for_digest: List[Dict[str, Any]] = []
     for item in assignments:
         if not isinstance(item, dict):
@@ -623,10 +689,10 @@ def build_desired_events(
         if not title:
             continue
         subject = _norm_text(item.get("subject"))
-        submitted = bool(item.get("submitted", False))
+        submitted = _cfg_bool(item.get("submitted", False))
         due_time = _parse_hhmm(item.get("due_time"))
         url = _norm_text(item.get("url"))
-        details = _norm_text(item.get("details") or item.get("notes"))
+        details = _norm_text(item.get("details") or item.get("notes") or item.get("note"))
 
         valid_assignments_for_digest.append(
             {
@@ -708,10 +774,15 @@ def build_desired_events(
             external_id=ext_slug,
         )
 
-        _claim_desired_event(
+        main_claimed = _claim_desired_event(
             ev_obj=ev_obj,
             fallback_sync_id=f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}",
-            signature=("assignment", due_date_obj.isoformat(), _normalize_for_fuzzy(f"{subject} {clean_title}")),
+            signature=(
+                "assignment", source, ext_slug or url_id, due_date_obj.isoformat(),
+                _normalize_for_fuzzy(f"{subject} {clean_title}"),
+                f"{due_time[0]:02d}:{due_time[1]:02d}" if due_time else "",
+                "submitted" if submitted else "pending",
+            ),
             existing_index=existing_index,
             claimed_sync_ids=claimed_sync_ids,
             claimed_signatures=claimed_signatures,
@@ -720,7 +791,7 @@ def build_desired_events(
             desired=desired,
         )
 
-        if notice_days_before > 0:
+        if notice_days_before > 0 and main_claimed:
             notice_date_obj = due_date_obj - dt.timedelta(days=notice_days_before)
             if ext_id:
                 notice_sync_id = f"{source}:assignment-notice:{ext_slug}"
@@ -737,9 +808,14 @@ def build_desired_events(
             # Skip notices already in the past. For submitted assignments,
             # only update a notice that already exists (marking it submitted)
             # instead of creating a new one.
-            if notice_date_obj >= collected_dt.date() and (
-                not window_start or notice_date_obj >= window_start
-            ) and (not submitted or notice_sync_id in existing_index):
+            if (
+                notice_sync_id in existing_index
+                or (
+                    notice_date_obj >= collected_dt.date()
+                    and (not window_start or notice_date_obj >= window_start)
+                    and not submitted
+                )
+            ):
                 notice_summary = (
                     f"{status_prefix}[告知・{notice_days_before}日前]{tag} {subj_part}{clean_title}"
                     f"（{due_date_obj.isoformat()}締切）"
@@ -777,9 +853,10 @@ def build_desired_events(
                         f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}"
                     ),
                     signature=(
-                        "assignment-notice",
+                        "assignment-notice", source, ext_slug or url_id,
                         notice_date_obj.isoformat(),
                         _normalize_for_fuzzy(f"{subject} {clean_title}"),
+                        "submitted" if submitted else "pending",
                     ),
                     existing_index=existing_index,
                     claimed_sync_ids=claimed_sync_ids,
@@ -789,7 +866,7 @@ def build_desired_events(
                     desired=desired,
                 )
 
-    events = collected.get("events") or []
+    events = _as_list(collected.get("events"))
     for item in events:
         if not isinstance(item, dict):
             continue
@@ -813,7 +890,7 @@ def build_desired_events(
         ext_slug = _slug_id(ext_id) if ext_id else ""
         url = _norm_text(item.get("url"))
         url_id = extract_url_stable_id(url)
-        details = _norm_text(item.get("details") or item.get("notes"))
+        details = _norm_text(item.get("details") or item.get("notes") or item.get("note"))
 
         if ext_id:
             sync_id = f"{source}:event:{ext_slug}:{date_obj.isoformat()}"
@@ -882,7 +959,11 @@ def build_desired_events(
         _claim_desired_event(
             ev_obj=ev_obj,
             fallback_sync_id=f"{source}:event:{_stable_hash(source, _normalize_for_fuzzy(title), date_obj.isoformat())}",
-            signature=("event", date_obj.isoformat(), _normalize_for_fuzzy(title)),
+            signature=(
+                "event", source, ext_slug or url_id, date_obj.isoformat(),
+                _normalize_for_fuzzy(title), category,
+                f"{start_hm[0]:02d}:{start_hm[1]:02d}" if start_hm else "",
+            ),
             existing_index=existing_index,
             claimed_sync_ids=claimed_sync_ids,
             claimed_signatures=claimed_signatures,
@@ -891,11 +972,11 @@ def build_desired_events(
             desired=desired,
         )
 
-    ms_cfg = config.get("morning_summary", {})
-    if ms_cfg.get("enabled", True):
-        sources_status = collected.get("sources") or {}
-        classi_st = sources_status.get("classi") or {}
-        loilo_st = sources_status.get("loilo") or {}
+    ms_cfg = _as_dict(config.get("morning_summary"))
+    if _cfg_bool(ms_cfg.get("enabled", True), True):
+        sources_status = _as_dict(collected.get("sources"))
+        classi_st = _as_dict(sources_status.get("classi"))
+        loilo_st = _as_dict(sources_status.get("loilo"))
         auth_needed = [
             name
             for name, st in (("Classi", classi_st), ("ロイロノート", loilo_st))
@@ -943,7 +1024,7 @@ def build_desired_events(
         else:
             body_lines.append("- なし")
 
-        notices = list(collected.get("notices") or []) + demoted_event_notices
+        notices = _as_list(collected.get("notices")) + demoted_event_notices
         body_lines.append("")
         body_lines.append(f"■ 学校連絡・お知らせ ({len(notices)}件)")
         if notices:
@@ -953,7 +1034,7 @@ def build_desired_events(
                 src = _norm_text(n.get("source"))
                 src_label = "Classi" if src.lower() == "classi" else "ロイロ" if "loilo" in src.lower() else (src or "学校")
                 n_title = _norm_text(n.get("title")) or "(無題)"
-                n_sum = _norm_text(n.get("summary") or n.get("notes"))
+                n_sum = _norm_text(n.get("summary") or n.get("notes") or n.get("note"))
                 n_date = _norm_text(n.get("posted_date") or n.get("date"))
                 prefix = f"({n_date}) " if n_date else ""
                 line = f"- [{src_label}] {prefix}{n_title}"
@@ -977,6 +1058,9 @@ def build_desired_events(
 
         st_hm = _parse_hhmm(ms_cfg.get("start_time", "06:00")) or (6, 0)
         en_hm = _parse_hhmm(ms_cfg.get("end_time", "06:30")) or (6, 30)
+        if en_hm <= st_hm:
+            en_dt = dt.datetime(2000, 1, 1, st_hm[0], st_hm[1]) + dt.timedelta(minutes=30)
+            en_hm = (en_dt.hour, en_dt.minute)
         desired.append(
             _make_desired_event(
                 sync_id=f"daily-summary:{summary_date}",

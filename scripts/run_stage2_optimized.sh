@@ -6,7 +6,8 @@ umask 077
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 FORCE_SYNC="${FORCE_SYNC:-0}"
-AGY_MODEL="${AGY_MODEL:-gemini-4-hydrogen-medium}"
+# Pipeline-internal AI is Hydrogen regardless of caller AGY_MODEL (Neon elsewhere).
+AGY_MODEL="${PIPELINE_AGY_MODEL:-gemini-4-hydrogen-medium}"
 
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
 if [ -x /usr/local/bin/python3 ]; then
@@ -39,9 +40,9 @@ chmod 700 "$DATA_DIR"
 
 TIMEOUT_ARR=()
 if command -v timeout >/dev/null 2>&1; then
-  TIMEOUT_ARR=(timeout 300)
+  TIMEOUT_ARR=(timeout -k 10 330)
 elif command -v gtimeout >/dev/null 2>&1; then
-  TIMEOUT_ARR=(gtimeout 300)
+  TIMEOUT_ARR=(gtimeout -k 10 330)
 fi
 
 ensure_keyring_unlocked() {
@@ -105,7 +106,7 @@ ensure_keyring_unlocked() {
 sync_calendar() {
   local should_record="${1:-1}"
 
-  rm -f "$SYNC_PLAN_FILE" "$SYNC_COMMANDS_FILE"
+  rm -f "$SYNC_PLAN_FILE" "$SYNC_COMMANDS_FILE" "$EXISTING_EVENTS_FILE"
 
   local window_json=""
   window_json="$("$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --print-window)"
@@ -117,9 +118,11 @@ sync_calendar() {
   fi
 
   bash -c "$existing_cmd"
-  if [ -f "$EXISTING_EVENTS_FILE" ]; then
-    chmod 600 "$EXISTING_EVENTS_FILE"
+  if [ ! -f "$EXISTING_EVENTS_FILE" ]; then
+    echo "ERROR: existing_events.json was not generated" >&2
+    return 1
   fi
+  chmod 600 "$EXISTING_EVENTS_FILE"
 
   "$PYTHON_BIN" "$REPO_DIR/sync_planner.py"
   if [ ! -f "$SYNC_PLAN_FILE" ]; then
@@ -128,13 +131,17 @@ sync_calendar() {
   fi
   chmod 600 "$SYNC_PLAN_FILE"
 
-  if [ -f "$SYNC_COMMANDS_FILE" ]; then
-    chmod 600 "$SYNC_COMMANDS_FILE"
-    bash "$SYNC_COMMANDS_FILE"
+  if [ ! -f "$SYNC_COMMANDS_FILE" ]; then
+    echo "ERROR: sync_commands.sh was not generated" >&2
+    return 1
   fi
+  chmod 600 "$SYNC_COMMANDS_FILE"
+  bash "$SYNC_COMMANDS_FILE"
 
   if [ "$should_record" -eq 1 ]; then
-    "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --record-synced >/dev/null 2>&1 || true
+    if ! "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --record-synced >/dev/null; then
+      echo "WARN: --record-synced failed; next run will re-sync" >&2
+    fi
   fi
 
   "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --print-3lines
@@ -191,13 +198,23 @@ if [ "$NEEDS_AI" -eq 0 ]; then
 fi
 
 # 3. AI 呼び出し（キーリング自己復旧 + 単一ターン JSON 変換）
-ensure_keyring_unlocked
+KEYRING_OK=1
+if ! ensure_keyring_unlocked; then
+  echo "WARN: keyring unavailable; treating as AI failure (bypass items still sync)" >&2
+  KEYRING_OK=0
+fi
 
+if [ ! -s "$PROMPT_FILE" ] || [ ! -s "$AI_INPUT_FILE" ]; then
+  echo "ERROR: prompt.md or ai_input.json missing/empty" >&2
+  exit 1
+fi
 COMBINED_PROMPT="$(printf '%s\n\n# 入力 JSON\n%s\n' "$(cat "$PROMPT_FILE")" "$(cat "$AI_INPUT_FILE")")"
 rm -f "$AI_OUTPUT_FILE"
 
 AI_FAILED=0
-if [ "${#TIMEOUT_ARR[@]}" -gt 0 ]; then
+if [ "$KEYRING_OK" -eq 0 ]; then
+  AI_FAILED=1
+elif [ "${#TIMEOUT_ARR[@]}" -gt 0 ]; then
   if ! "${TIMEOUT_ARR[@]}" agy -p "$COMBINED_PROMPT" --print-timeout 300s --model "$AGY_MODEL" > "$AI_OUTPUT_FILE"; then
     AI_FAILED=1
   fi

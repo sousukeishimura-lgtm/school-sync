@@ -43,13 +43,21 @@ chmod 700 "$LOG_DIR" "$DATA_DIR"
 
 # 3. 多重起動防止（PID 生存確認付きロック）
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  OLD_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+  OLD_PID=""
+  for _try in 1 2 3 4 5; do
+    OLD_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    [ -n "$OLD_PID" ] && break
+    sleep 1
+  done
+  if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "0" ] && kill -0 "$OLD_PID" 2>/dev/null; then
     echo "BUSY: すでに別の収集処理が実行中です。"
     exit 0
   fi
   rm -rf "$LOCK_DIR"
-  mkdir "$LOCK_DIR"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "BUSY: すでに別の収集処理が実行中です。"
+    exit 0
+  fi
 fi
 echo "$$" > "$LOCK_DIR/pid"
 
@@ -59,7 +67,9 @@ exec > "$LATEST_LOG" 2>&1
 
 on_exit() {
   local rc=$?
-  rm -rf "$LOCK_DIR" 2>/dev/null || true
+  if [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+  fi
   chmod 600 "$LATEST_LOG" 2>/dev/null || true
   if [ "$rc" -ne 0 ]; then
     cp "$LATEST_LOG" "$LOG_DIR/error_$(date '+%Y%m%d_%H%M%S').log" 2>/dev/null || true
@@ -108,10 +118,18 @@ if [ "${WAIT_NETWORK_SEC:-0}" -gt 0 ] 2>/dev/null && command -v curl >/dev/null 
 fi
 
 # 第1段: .env を読んで情報抽出のみ実施（ID/PWをLLMに渡さない）
-node "$BASE_DIR/fetch_school.js"
+if command -v timeout >/dev/null 2>&1; then
+  timeout -k 30 1800 node "$BASE_DIR/fetch_school.js" 3>&-
+else
+  node "$BASE_DIR/fetch_school.js" 3>&-
+fi
 
 # 第2段: 3状態判定・前処理・単一ターンAI・カレンダー同期
-REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" bash scripts/run_stage2_optimized.sh
+if command -v timeout >/dev/null 2>&1; then
+  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" timeout -k 30 1800 bash scripts/run_stage2_optimized.sh 3>&-
+else
+  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" bash scripts/run_stage2_optimized.sh 3>&-
+fi
 
 if grep -qiE 'needs authentication|no credentials found: run gcalendar auth login|"status":[[:space:]]*"not_connected"|insufficientPermissions' "$LATEST_LOG"; then
   echo "ERROR: Google Calendar auth required"

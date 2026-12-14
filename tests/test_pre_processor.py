@@ -370,6 +370,35 @@ class TestPreProcessor(unittest.TestCase):
         self.assertEqual(len(col["assignments"]), 1)
         self.assertEqual(len(json.loads(cache.read_text(encoding="utf-8"))["entries"]), 0)
 
+    def test_audit_alias_boundary_and_deadline_validation(self) -> None:
+        sys.path.insert(0, str(SCRIPT.parent))
+        import pre_processor as pp
+        aliases = {"数学I": "数学Ⅰ", "数I": "数学Ⅰ", "英コミI": "英コミⅠ"}
+        self.assertEqual(pp.normalize_subject("数学II", aliases), "数学II")
+        self.assertEqual(pp.normalize_subject("英コミII", aliases), "英コミII")
+        self.assertEqual(pp.normalize_subject("数学I", aliases), "数学Ⅰ")
+        import datetime as dt
+        base = dt.date(2026, 12, 14)
+        due, _, _ = pp._extract_due_from_deadline({"deadline_text": "2026/12/10配布 明日締切"}, base)
+        self.assertIsNone(due)
+        due, _, _ = pp._extract_due_from_deadline({"deadline_text": "2026/13/40 25:99"}, base)
+        self.assertIsNone(due)
+        due, tm, _ = pp._extract_due_from_deadline({"deadline_text": "明日 22時"}, base)
+        self.assertEqual((due, tm), ("2026-12-15", "22:00"))
+
+    def test_audit_corrupt_raw_fails(self) -> None:
+        raw = self.root / "raw.json"; raw.write_text("{broken", encoding="utf-8")
+        cache = self.root / "cache.json"; ai_in = self.root / "in.json"
+        meta = self.root / "meta.json"; collected = self.root / "col.json"
+        collected.write_text('{"keep": true}', encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "prepare", "--raw", str(raw), "--cache", str(cache),
+             "--config", str(self.config), "--out-input", str(ai_in), "--out-meta", str(meta),
+             "--out-collected", str(collected)],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(collected.read_text(encoding="utf-8")), {"keep": True})
+
 
 if __name__ == "__main__":
     unittest.main()
