@@ -62,11 +62,13 @@ _agy_ensure_keyring() {
     done
     if ! _agy_tools_present; then
       # Proxy is scoped to apt only; never exported to later children.
-      env http_proxy="${http_proxy:-${HTTPS_PROXY:-}}" https_proxy="${https_proxy:-${HTTPS_PROXY:-}}" \
+      local _http_p="${http_proxy:-${HTTP_PROXY:-${HTTPS_PROXY:-}}}"
+      local _https_p="${https_proxy:-${HTTPS_PROXY:-${HTTP_PROXY:-}}}"
+      env http_proxy="$_http_p" https_proxy="$_https_p" \
         apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=2 \
         -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
         update -qq >/dev/null 2>&1 || true
-      env http_proxy="${http_proxy:-${HTTPS_PROXY:-}}" https_proxy="${https_proxy:-${HTTPS_PROXY:-}}" \
+      env http_proxy="$_http_p" https_proxy="$_https_p" \
         DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 \
         -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
         install -y -qq gnome-keyring libsecret-tools dbus dbus-x11 \
@@ -87,15 +89,21 @@ _agy_ensure_keyring() {
   # full name never matches, so a locked daemon would never be killed
   # and --unlock restarts would pile up without unlocking (2026-12-15).
   _agy_kill_keyring() {
-    local _pids="" _i=0
-    _pids="$(pgrep -x -u "$(id -u)" gnome-keyring-d 2>/dev/null || true)"
-    [ -n "$_pids" ] || return 0
-    kill $_pids 2>/dev/null || true
+    local _pids=() _p="" _i=0
+    while IFS= read -r _p; do
+      [ -n "$_p" ] && _pids+=("$_p")
+    done < <(pgrep -x -u "$(id -u)" gnome-keyring-d 2>/dev/null || true)
+    [ "${#_pids[@]}" -gt 0 ] || return 0
+    kill "${_pids[@]}" 2>/dev/null || true
     while [ "$_i" -lt 5 ]; do
       pgrep -x -u "$(id -u)" gnome-keyring-d >/dev/null 2>&1 || return 0
       sleep 1; _i=$((_i + 1))
     done
-    kill -9 $(pgrep -x -u "$(id -u)" gnome-keyring-d 2>/dev/null) 2>/dev/null || true
+    _pids=()
+    while IFS= read -r _p; do
+      [ -n "$_p" ] && _pids+=("$_p")
+    done < <(pgrep -x -u "$(id -u)" gnome-keyring-d 2>/dev/null || true)
+    [ "${#_pids[@]}" -gt 0 ] && kill -9 "${_pids[@]}" 2>/dev/null || true
   }
 
   _agy_bus_alive() {
