@@ -866,6 +866,247 @@ class TestSyncPlanner(unittest.TestCase):
             for p in (out_plan, out_sh, d / "last_synced_state.json"):
                 self.assertEqual(p.stat().st_mode & 0o777, 0o600)
 
+    def test_event_category_change_both_directions_and_cross_source_dedup(self) -> None:
+        # Existing [学校情報] 進研模試 (legacy classi source / different external_id)
+        # vs desired [テスト] 進研模試 (classi_group2_feed) on same day -> update, NOT create.
+        existing_fwd = [
+            {
+                "id": "evt_shinken_old",
+                "summary": "[学校情報] 進研模試",
+                "description": "取得元: Classi\n種別: 学校情報\n\n[school-sync-id: classi:event:old-post-1:2026-12-20]\n[school-sync-hash: oldhash11111]",
+                "start": {"date": "2026-12-20"},
+                "end": {"date": "2026-12-21"},
+                "colorId": "2",
+            }
+        ]
+        collected_fwd = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [],
+            "events": [
+                {
+                    "source": "classi_group2_feed",
+                    "external_id": "chunk-post-99",
+                    "category": "テスト",
+                    "title": "進研模試",
+                    "date": "2026-12-20",
+                    "end_date": None,
+                    "start_time": None,
+                    "end_time": None,
+                    "url": "",
+                    "details": "模試実施",
+                },
+                # Duplicate in same run with different category & source must collapse
+                {
+                    "source": "classi_home",
+                    "external_id": "home-post-77",
+                    "category": "学校情報",
+                    "title": "進研模試",
+                    "date": "2026-12-20",
+                    "end_date": None,
+                    "start_time": None,
+                    "end_time": None,
+                    "url": "",
+                    "details": "模試実施",
+                },
+            ],
+            "notices": [],
+        }
+        plan_fwd = sync_planner.compute_sync_plan(collected_fwd, existing_fwd, SAMPLE_CONFIG)
+        ev_acts_fwd = [a for a in plan_fwd["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(ev_acts_fwd), 1)
+        self.assertEqual(ev_acts_fwd[0]["action"], "update")
+        self.assertEqual(ev_acts_fwd[0]["event_id"], "evt_shinken_old")
+        self.assertEqual(ev_acts_fwd[0]["summary"], "[テスト] 進研模試")
+
+        # Reverse direction: existing [テスト] 進研模試 vs desired [学校情報] 進研模試 -> update, NOT create.
+        existing_rev = [
+            {
+                "id": "evt_shinken_test",
+                "summary": "[テスト] 進研模試",
+                "description": "取得元: Classi\n種別: テスト\n\n[school-sync-id: classi_group2_feed:event:chunk-post-99:2026-12-20]\n[school-sync-hash: oldhash22222]",
+                "start": {"date": "2026-12-20"},
+                "end": {"date": "2026-12-21"},
+                "colorId": "2",
+            }
+        ]
+        collected_rev = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [],
+            "events": [
+                {
+                    "source": "school",
+                    "external_id": "",
+                    "category": "学校情報",
+                    "title": "進研模試",
+                    "date": "2026-12-20",
+                    "end_date": None,
+                    "start_time": None,
+                    "end_time": None,
+                    "url": "",
+                    "details": "",
+                }
+            ],
+            "notices": [],
+        }
+        plan_rev = sync_planner.compute_sync_plan(collected_rev, existing_rev, SAMPLE_CONFIG)
+        ev_acts_rev = [a for a in plan_rev["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(ev_acts_rev), 1)
+        self.assertEqual(ev_acts_rev[0]["action"], "update")
+        self.assertEqual(ev_acts_rev[0]["event_id"], "evt_shinken_test")
+        self.assertEqual(ev_acts_rev[0]["summary"], "[学校情報] 進研模試")
+
+    def test_event_category_wobble_never_duplicates(self) -> None:
+        categories = ["学校情報", "テスト", "行事", "テスト", "テスト", "補習", "学校情報"]
+        existing: list[dict] = []
+        for idx, cat in enumerate(categories):
+            collected = {
+                "collected_at": "2026-12-15T07:00:00+09:00",
+                "run_date": "2026-12-15",
+                "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+                "assignments": [],
+                "events": [
+                    {
+                        "source": "classi_group2_feed" if idx % 2 == 0 else "classi",
+                        "external_id": f"post-{idx}",
+                        "category": cat,
+                        "title": "進研模試",
+                        "date": "2026-12-20",
+                        "end_date": None,
+                        "start_time": None,
+                        "end_time": None,
+                        "url": "",
+                        "details": "",
+                    }
+                ],
+                "notices": [],
+            }
+            existing_map = sync_planner._index_existing_events(existing)
+            desired = sync_planner.build_desired_events(collected, SAMPLE_CONFIG, existing_map=existing_map)
+            plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
+            ev_acts = [a for a in plan["actions"] if ":event:" in a["sync_id"]]
+            self.assertEqual(len(ev_acts), 1)
+            if idx == 0:
+                self.assertEqual(ev_acts[0]["action"], "create")
+            elif categories[idx] == categories[idx - 1]:
+                self.assertEqual(ev_acts[0]["action"], "skip")
+            else:
+                self.assertEqual(ev_acts[0]["action"], "update")
+            # Simulate applying the single event to calendar
+            desired_ev = next(d for d in desired if d["kind"] == "event")
+            existing = [
+                {
+                    "id": "evt_stable_1",
+                    "summary": desired_ev["summary"],
+                    "description": desired_ev["description"],
+                    "start": {"date": desired_ev["start"]},
+                    "end": {"date": desired_ev["end"]},
+                    "colorId": desired_ev["color_id"],
+                }
+            ]
+
+    def test_event_dedup_guards_notice_vs_main_numbers_and_times(self) -> None:
+        existing = [
+            # Notice event on 2026-12-17 must NOT match a main assignment on 2026-12-17
+            {
+                "id": "evt_notice_only",
+                "summary": "[告知・3日前][Classi課題] 英語: 単語テスト（2026-12-20締切）",
+                "description": "取得元: Classi\n\n[school-sync-id: classi:assignment-notice:notice-1]\n[school-sync-hash: h1]",
+                "start": {"date": "2026-12-17"},
+                "end": {"date": "2026-12-18"},
+            },
+            # Number guard: Print60 must NOT absorb Print61
+            {
+                "id": "evt_print_60",
+                "summary": "[学校情報] Print60",
+                "description": "取得元: Classi\n\n[school-sync-id: classi:event:p60:2026-12-20]\n[school-sync-hash: h2]",
+                "start": {"date": "2026-12-20"},
+                "end": {"date": "2026-12-21"},
+            },
+            # Timed event at 09:00 must NOT absorb a distinct timed event at 15:00
+            {
+                "id": "evt_morning_hoshu",
+                "summary": "[学校情報] 英語補習",
+                "description": "取得元: Classi\n\n[school-sync-id: classi:event:hoshu-am:2026-12-21]\n[school-sync-hash: h3]",
+                "start": {"dateTime": "2026-12-21T09:00:00+09:00"},
+                "end": {"dateTime": "2026-12-21T10:00:00+09:00"},
+            },
+            # Container post event on 2026-12-22 must NOT be hijacked by event on 2026-12-23
+            {
+                "id": "evt_container_22",
+                "summary": "[学校情報] 終業式",
+                "description": "取得元: Classi\n\n[school-sync-id: classi:event:monthly-pdf:2026-12-22]\n[school-sync-hash: h4]",
+                "start": {"date": "2026-12-22"},
+                "end": {"date": "2026-12-23"},
+            },
+        ]
+        collected = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "classi",
+                    "external_id": "",
+                    "subject": "英語",
+                    "title": "単語テスト",
+                    "due_date": "2026-12-17",
+                    "submitted": False,
+                }
+            ],
+            "events": [
+                {
+                    "source": "classi",
+                    "external_id": "",
+                    "category": "テスト",
+                    "title": "Print61",
+                    "date": "2026-12-20",
+                },
+                {
+                    "source": "classi",
+                    "external_id": "",
+                    "category": "補習",
+                    "title": "英語補習",
+                    "date": "2026-12-21",
+                    "start_time": "15:00",
+                    "end_time": "16:00",
+                },
+                {
+                    "source": "classi",
+                    "external_id": "monthly-pdf",
+                    "category": "行事",
+                    "title": "大掃除",
+                    "date": "2026-12-23",
+                },
+            ],
+            "notices": [],
+        }
+        plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
+        acts = [a for a in plan["actions"] if not a["sync_id"].startswith("daily-summary:")]
+        # Main assignment on 12-17 must be created separately (not matched to notice)
+        main_asgn = [a for a in acts if ":assignment:" in a["sync_id"]]
+        self.assertEqual(len(main_asgn), 1)
+        self.assertEqual(main_asgn[0]["action"], "create")
+        self.assertNotEqual(main_asgn[0].get("event_id"), "evt_notice_only")
+
+        # Print61 must be created separately (not absorbed into Print60)
+        p61 = [a for a in acts if "Print61" in a["summary"]]
+        self.assertEqual(len(p61), 1)
+        self.assertEqual(p61[0]["action"], "create")
+
+        # 15:00 英語補習 must be created separately (not absorbed into 09:00 英語補習)
+        hoshu = [a for a in acts if "英語補習" in a["summary"]]
+        self.assertEqual(len(hoshu), 1)
+        self.assertEqual(hoshu[0]["action"], "create")
+
+        # 大掃除 on 12-23 from monthly-pdf must NOT hijack 終業式 on 12-22
+        soji = [a for a in acts if "大掃除" in a["summary"]]
+        self.assertEqual(len(soji), 1)
+        self.assertEqual(soji[0]["action"], "create")
+
 
 if __name__ == "__main__":
     unittest.main()
