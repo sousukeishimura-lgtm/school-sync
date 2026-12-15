@@ -356,6 +356,9 @@ def extract_timetable_hint(timetable_path: Path | None, texts: list[str], today:
     return hint[:1200] if hint else content[:1200]
 
 
+_ALIAS_PATTERN_CACHE: dict[str, re.Pattern[str]] = {}
+
+
 def normalize_subject(title: str, aliases: dict[str, str]) -> str:
     out = title
     if not isinstance(aliases, dict):
@@ -363,8 +366,14 @@ def normalize_subject(title: str, aliases: dict[str, str]) -> str:
     for src, dst in aliases.items():
         if not src or not isinstance(dst, str):
             continue
+        src_key = str(src)
         # Boundary-aware: 数学II / 英コミII / 関数I must not be rewritten.
-        pattern = re.compile(r"(?<![A-Za-z0-9\u4e00-\u9fff])" + re.escape(str(src)) + r"(?![A-Za-z0-9\u2160-\u2169])")
+        pattern = _ALIAS_PATTERN_CACHE.get(src_key)
+        if pattern is None:
+            pattern = re.compile(
+                r"(?<![A-Za-z0-9\u4e00-\u9fff])" + re.escape(src_key) + r"(?![A-Za-z0-9\u2160-\u2169])"
+            )
+            _ALIAS_PATTERN_CACHE[src_key] = pattern
         out = pattern.sub(dst, out)
     return out
 
@@ -430,6 +439,7 @@ def prune_cache(cache: dict[str, Any], now: dt.datetime, ttl_days: int, max_item
             continue  # unparseable timestamp: treat as expired
         if ts > now:
             ts = now
+            v = dict(v)
             v["lastAccessedAt"] = now.isoformat()
         entry_cutoff = now - dt.timedelta(days=min(ttl_days, 3)) if v.get("empty") else cutoff
         if ts >= entry_cutoff:
@@ -956,7 +966,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             cached_count += 1
             entry = entries[item_hash]
             if not entry.get("empty"):
-                entry["lastAccessedAt"] = now.isoformat()
+                entries[item_hash] = {**entry, "lastAccessedAt": now.isoformat()}
             for key, sink in (
                 ("assignments", cached_assignments),
                 ("events", cached_events),
@@ -994,15 +1004,18 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             + 220
         )
         candidate_ref_id = len(ai_items) + 1
-        candidate_obj = {
+        candidate_obj: dict[str, Any] = {
             "ref_id": candidate_ref_id,
             "source": item["source"],
             "subject": item["subject"],
-            "posted_at": item["posted_at"],
-            "is_ocr_only": item["is_ocr_only"],
-            "ocr_conf": item["ocr_conf"],
-            "text": trimmed,
         }
+        if item["posted_at"]:
+            candidate_obj["posted_at"] = item["posted_at"]
+        if item["is_ocr_only"]:
+            candidate_obj["is_ocr_only"] = True
+        if item["ocr_conf"] is not None:
+            candidate_obj["ocr_conf"] = item["ocr_conf"]
+        candidate_obj["text"] = trimmed
         est_bytes = len(json.dumps(candidate_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
         if (
             max_ai_items <= 0
@@ -1028,7 +1041,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "ocr_conf": item["ocr_conf"],
         }
 
-    atomic_write_json(cache_path, cache)
+    if not (cache_path.exists() and cache == loaded_cache):
+        atomic_write_json(cache_path, cache)
 
     needs_ai = len(ai_items) > 0
     classi_raw = raw.get("classi") if isinstance(raw.get("classi"), dict) else {}
@@ -1153,6 +1167,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
     ref_map = meta.get("ref_map") or {}
     processed_refs: set[str] = set()
 
+    parse_ok = False
     if args.ai_failed:
         ai_partial_failure = True
     else:
@@ -1299,24 +1314,26 @@ def cmd_merge(args: argparse.Namespace) -> int:
             if len(processed_refs) < len(ref_map):
                 ai_partial_failure = True
 
-    for ref_key, ref_meta in ref_map.items():
-        if ref_key in processed_refs or not isinstance(ref_meta, dict):
-            continue
-        item_hash = str(ref_meta.get("item_hash") or "")
-        if not item_hash:
-            continue
-        prev_fail = failures.get(item_hash) if isinstance(failures.get(item_hash), dict) else {}
-        new_count = max(0, _cfg_int(prev_fail.get("count", 0), 0)) + 1
-        next_retry_at = (
-            (now + dt.timedelta(hours=FAILURE_COOLDOWN_HOURS)).isoformat()
-            if new_count >= FAILURE_COOLDOWN_THRESHOLD
-            else None
-        )
-        failures[item_hash] = {
-            "count": new_count,
-            "lastFailedAt": now.isoformat(),
-            "next_retry_at": next_retry_at,
-        }
+    # 全体障害（--ai-failed / JSON全体パース失敗）では個別アイテムにクールダウンを付けない
+    if (not args.ai_failed) and parse_ok:
+        for ref_key, ref_meta in ref_map.items():
+            if ref_key in processed_refs or not isinstance(ref_meta, dict):
+                continue
+            item_hash = str(ref_meta.get("item_hash") or "")
+            if not item_hash:
+                continue
+            prev_fail = failures.get(item_hash) if isinstance(failures.get(item_hash), dict) else {}
+            new_count = max(0, _cfg_int(prev_fail.get("count", 0), 0)) + 1
+            next_retry_at = (
+                (now + dt.timedelta(hours=FAILURE_COOLDOWN_HOURS)).isoformat()
+                if new_count >= FAILURE_COOLDOWN_THRESHOLD
+                else None
+            )
+            failures[item_hash] = {
+                "count": new_count,
+                "lastFailedAt": now.isoformat(),
+                "next_retry_at": next_retry_at,
+            }
 
     cache = prune_cache(cache, now, ttl_days, max_items)
     atomic_write_json(cache_path, cache)

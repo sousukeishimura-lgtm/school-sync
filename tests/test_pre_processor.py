@@ -790,8 +790,10 @@ class TestPreProcessor(unittest.TestCase):
         self.assertEqual(len(in1["items"]), 1)
         self.assertIn("不良アイテムA", in1["items"][0]["text"])
 
+        # AI returns valid JSON, but target ref_id is missing -> per-item failure
+        ai_out_path.write_text(json.dumps({"results": []}), encoding="utf-8")
         run_cli(
-            "merge", "--meta", str(out_meta), "--ai-failed",
+            "merge", "--meta", str(out_meta), "--ai-output", str(ai_out_path),
             "--cache", str(cache_path), "--config", str(cfg_path),
             "--out-collected", str(out_collected), "--now", t0,
         )
@@ -831,8 +833,9 @@ class TestPreProcessor(unittest.TestCase):
                 ).stdout
             )
             self.assertTrue(prep["needs_ai"])
+            ai_out_path.write_text(json.dumps({"results": []}), encoding="utf-8")
             run_cli(
-                "merge", "--meta", str(out_meta), "--ai-failed",
+                "merge", "--meta", str(out_meta), "--ai-output", str(ai_out_path),
                 "--cache", str(cache_path), "--config", str(cfg_path),
                 "--out-collected", str(out_collected), "--now", ts,
             )
@@ -944,6 +947,136 @@ class TestPreProcessor(unittest.TestCase):
         self.assertEqual(len(chunks), 2)
         self.assertTrue(chunks[0].startswith("2026/12/14 10:30 田中先生"))
         self.assertTrue(chunks[1].startswith("2026/12/15 08:15 教務部"))
+
+    def test_ai_failed_3_times_does_not_increment_failures_and_retries_immediately(self) -> None:
+        raw_path = self.root / "raw_ai_fail.json"
+        cfg_path = self.root / "config_ai_fail.json"
+        cache_path = self.root / "cache_ai_fail.json"
+        out_input = self.root / "ai_input_fail.json"
+        out_meta = self.root / "ai_meta_fail.json"
+        out_collected = self.root / "collected_fail.json"
+        ai_out_path = self.root / "ai_out_corrupt.json"
+
+        raw_path.write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-14",
+                    "classi": {
+                        "status": "ok",
+                        "sections": {"notification": {"text": "2026/12/14 08:00\n重要連絡: 明日の持ち物"}},
+                    },
+                    "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cfg_path.write_text(json.dumps({"max_ai_items_per_run": 5}), encoding="utf-8")
+
+        for ts in (
+            "2026-12-14T07:00:00+09:00",
+            "2026-12-14T07:10:00+09:00",
+            "2026-12-14T07:20:00+09:00",
+        ):
+            prep = json.loads(
+                run_cli(
+                    "prepare", "--raw", str(raw_path), "--cache", str(cache_path),
+                    "--config", str(cfg_path), "--out-input", str(out_input),
+                    "--out-meta", str(out_meta), "--out-collected", str(out_collected),
+                    "--now", ts,
+                ).stdout
+            )
+            self.assertTrue(prep["needs_ai"])
+            run_cli(
+                "merge", "--meta", str(out_meta), "--ai-failed",
+                "--cache", str(cache_path), "--config", str(cfg_path),
+                "--out-collected", str(out_collected), "--now", ts,
+            )
+
+        # Also verify whole-response JSON parse failure does not increment failures
+        ai_out_path.write_text("{not valid json", encoding="utf-8")
+        run_cli(
+            "merge", "--meta", str(out_meta), "--ai-output", str(ai_out_path),
+            "--cache", str(cache_path), "--config", str(cfg_path),
+            "--out-collected", str(out_collected), "--now", "2026-12-14T07:25:00+09:00",
+        )
+
+        cache_after = json.loads(cache_path.read_text(encoding="utf-8"))
+        self.assertEqual(cache_after["failures"], {})
+
+        # Immediately after recovery, the item is still eligible for AI analysis
+        prep_after = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw_path), "--cache", str(cache_path),
+                "--config", str(cfg_path), "--out-input", str(out_input),
+                "--out-meta", str(out_meta), "--out-collected", str(out_collected),
+                "--now", "2026-12-14T07:30:00+09:00",
+            ).stdout
+        )
+        self.assertTrue(prep_after["needs_ai"])
+        self.assertEqual(prep_after["items_sent_to_ai"], 1)
+
+    def test_ai_input_omits_default_keys_and_preserves_non_default_keys(self) -> None:
+        raw_path = self.root / "raw_omit.json"
+        cache_path = self.root / "cache_omit.json"
+        out_input = self.root / "ai_input_omit.json"
+        out_meta = self.root / "ai_meta_omit.json"
+        out_collected = self.root / "collected_omit.json"
+
+        raw_path.write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-14",
+                    "classi": {
+                        "status": "ok",
+                        "sections": {"notification": ["通常のお知らせ本文です。"]},
+                    },
+                    "loilo": {
+                        "status": "ok",
+                        "active_submissions": [],
+                        "recent_timeline": [
+                            {
+                                "course": "数I",
+                                "entries": [
+                                    "12月14日(月) 09:00 (先生 -> 全体) [画像OCR (conf:82): <ocr_text>プリント提出</ocr_text>]"
+                                ],
+                            }
+                        ],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        res = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw_path), "--cache", str(cache_path),
+                "--config", str(self.config), "--out-input", str(out_input),
+                "--out-meta", str(out_meta), "--out-collected", str(out_collected),
+                "--now", "2026-12-14T07:00:00+09:00",
+            ).stdout
+        )
+        self.assertTrue(res["needs_ai"])
+        in_data = json.loads(out_input.read_text(encoding="utf-8"))
+        normal_item = next(x for x in in_data["items"] if x["source"] == "classi_notification")
+        ocr_item = next(x for x in in_data["items"] if x["source"] == "loilo_timeline")
+
+        self.assertNotIn("posted_at", normal_item)
+        self.assertNotIn("is_ocr_only", normal_item)
+        self.assertNotIn("ocr_conf", normal_item)
+        self.assertEqual(normal_item["text"], "通常のお知らせ本文です。")
+
+        self.assertEqual(ocr_item["posted_at"], "12月14日(月) 09:00")
+        self.assertTrue(ocr_item["is_ocr_only"])
+        self.assertEqual(ocr_item["ocr_conf"], 82)
+
+        # ref_map still retains all metadata keys
+        meta_data = json.loads(out_meta.read_text(encoding="utf-8"))
+        normal_ref = meta_data["ref_map"][str(normal_item["ref_id"])]
+        self.assertIn("posted_at", normal_ref)
+        self.assertIn("is_ocr_only", normal_ref)
+        self.assertIn("ocr_conf", normal_ref)
 
 
 if __name__ == "__main__":
