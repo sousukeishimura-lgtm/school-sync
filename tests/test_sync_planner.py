@@ -584,7 +584,7 @@ class TestSyncPlanner(unittest.TestCase):
         }
 
         plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG, backend="hatch_gws_cli")
-        non_summary = [a for a in plan["actions"] if not a["sync_id"].startswith("summary:")]
+        non_summary = [a for a in plan["actions"] if not a["sync_id"].startswith("daily-summary:")]
 
         # evt_ext_1 updated with normalized summary (no double tag / no double subject), no duplicate created
         ext_acts = [a for a in non_summary if a["sync_id"] == "loilo:assignment:sub-box-60"]

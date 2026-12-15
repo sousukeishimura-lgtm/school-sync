@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for pre_processor.py using synthetic fixture data only."""
 
+import datetime as dt
 import json
 import os
 import stat
@@ -11,6 +12,9 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "pre_processor.py"
+if str(SCRIPT.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT.parent))
+import pre_processor
 
 
 def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
@@ -903,6 +907,43 @@ class TestPreProcessor(unittest.TestCase):
         self.assertLessEqual(len(raw_bytes), 2500)
         # Compact JSON has no indentation newlines inside
         self.assertEqual(len(raw_bytes.decode("utf-8").strip().splitlines()), 1)
+
+    def test_pr18_resolve_month_day_window_minus14_to_plus330(self) -> None:
+        base = dt.date(2026, 12, 14)
+        # -14 days -> resolves to same year (recent past)
+        self.assertEqual(pre_processor._resolve_month_day(11, 30, base), "2026-11-30")
+        # -15 days -> outside [-14, +330] (next year is +350 days) -> None
+        self.assertIsNone(pre_processor._resolve_month_day(11, 29, base))
+        # -43 days in 2026 / +322 days in 2027 -> resolves to future 2027-11-01
+        self.assertEqual(pre_processor._resolve_month_day(11, 1, base), "2027-11-01")
+        # +330 days -> boundary inclusive -> resolves to 2027-11-09
+        self.assertEqual(pre_processor._resolve_month_day(11, 9, base), "2027-11-09")
+        # +331 days (and -34 days in 2026) -> outside [-14, +330] -> None
+        self.assertIsNone(pre_processor._resolve_month_day(11, 10, base))
+        # Year rollover +32 days -> resolves to 2027-01-15
+        self.assertEqual(pre_processor._resolve_month_day(1, 15, base), "2027-01-15")
+
+    def test_pr18_classi_post_boundary_matches_date_with_author_and_splits_chunks(self) -> None:
+        self.assertIsNotNone(pre_processor.CLASSI_POST_BOUNDARY_RE.match("2026/12/14 10:30 田中先生"))
+        self.assertIsNotNone(pre_processor.CLASSI_POST_BOUNDARY_RE.match("2026年12月14日(月) 08:45 教務部"))
+        self.assertIsNotNone(pre_processor.CLASSI_POST_BOUNDARY_RE.match("12月14日（月） 鹿毛"))
+        self.assertIsNotNone(pre_processor.CLASSI_POST_BOUNDARY_RE.match("2026/12/14"))
+        # Body lines starting with M月D日 followed directly by Japanese particles must not match
+        self.assertIsNone(pre_processor.CLASSI_POST_BOUNDARY_RE.match("12月14日までに提出してください"))
+        self.assertIsNone(pre_processor.CLASSI_POST_BOUNDARY_RE.match("12月14日の授業は教室変更です"))
+
+        text = "\n".join(
+            [
+                "2026/12/14 10:30 田中先生",
+                "12月14日までに数学プリントを提出してください。" * 4,
+                "2026/12/15 08:15 教務部",
+                "来週の保護者会について案内を配布しました。" * 4,
+            ]
+        )
+        chunks = pre_processor.split_classi_section_text(text, max_chunk_chars=130)
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(chunks[0].startswith("2026/12/14 10:30 田中先生"))
+        self.assertTrue(chunks[1].startswith("2026/12/15 08:15 教務部"))
 
 
 if __name__ == "__main__":
