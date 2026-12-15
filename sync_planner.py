@@ -37,11 +37,12 @@ SYNC_HASH_RE = re.compile(r"^\[school-sync-hash:\s*([^\]]+)\]\s*$", re.MULTILINE
 DATE_YYYYMMDD_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 TITLE_PREFIX_RE = re.compile(r"^(?:\[[^\]]+\]|【[^】]+】)\s*")
 KNOWN_TAG_RE = re.compile(
-    r"(?:\[(?:学校情報|行事|テスト|持ち物|時間割変更|補習|提出済|告知・\d+日前|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)\]|"
-    r"【(?:学校情報|行事|テスト|持ち物|時間割変更|補習|提出済|告知・\d+日前|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)】)\s*",
+    r"(?:\[(?:学校情報|行事|テスト|持ち物|時間割変更|補習|提出済|告知・\d+日前|遅れ|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)\]|"
+    r"【(?:学校情報|行事|テスト|持ち物|時間割変更|補習|提出済|告知・\d+日前|遅れ|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)】)\s*",
     re.IGNORECASE,
 )
 NOTICE_TAG_RE = re.compile(r"(?:\[告知(?:[・\-\s][^\]]+)?\]|【告知(?:[・\-\s][^】]+)?】)")
+OVERDUE_TAG_RE = re.compile(r"(?:\[遅れ(?:[・\-\s][^\]]+)?\]|【遅れ(?:[・\-\s][^】]+)?】)")
 FUZZY_NOISE_RE = re.compile(r"[\s\-_/・、。,.!！?？:：;；()（）「」『』【】\[\]の]+")
 HEX_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
 AUTH_ERROR_RE = re.compile(
@@ -276,7 +277,7 @@ def _normalize_for_fuzzy(title: Optional[str]) -> str:
 
 def _strip_redundant_assignment_prefix(title: str, subject: str) -> str:
     out = _norm_text(title)
-    out = re.sub(r"^(?:\[(?:提出済|Classi課題|ロイロ課題|学校課題|Classi)\]\s*)+", "", out).strip()
+    out = re.sub(r"^(?:\[(?:提出済|遅れ|Classi課題|ロイロ課題|学校課題|Classi)\]\s*)+", "", out).strip()
     subj = _norm_text(subject)
     if out and subj:
         escaped = re.escape(subj)
@@ -552,6 +553,7 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
             "parsed_date": _parse_date(event_date),
             "summary": ev.get("summary") or "",
             "is_notice_tag": bool(NOTICE_TAG_RE.search(_norm_text(ev.get("summary")))),
+            "is_overdue_tag": bool(OVERDUE_TAG_RE.search(_norm_text(ev.get("summary")))),
             "color_id": str(ev.get("colorId") or ""),
             "has_color_id": "colorId" in ev,
             "external_id": _extract_external_id_from_existing(ev, sync_id),
@@ -695,11 +697,17 @@ def _find_fuzzy_existing_match(
     desired_source = desired_ev.get("source") or ""
     desired_family = _source_family(desired_source)
     cand_is_notice_tag = bool(NOTICE_TAG_RE.search(_norm_text(cand_summary)))
+    cand_is_overdue_tag = bool(OVERDUE_TAG_RE.search(_norm_text(cand_summary)))
     cand_all_day = bool(desired_ev.get("all_day"))
     cand_time = _extract_start_hhmm_jst(desired_ev.get("start"), cand_all_day)
     cand_numbers = re.findall(r"\d+", cand_norm)
 
-    max_day_delta = 1 if desired_kind in ("assignment", "assignment-notice") else 0
+    if desired_kind == "assignment-overdue":
+        max_day_delta = 14
+    elif desired_kind in ("assignment", "assignment-notice"):
+        max_day_delta = 1
+    else:
+        max_day_delta = 0
     best_sid: Optional[str] = None
     best_rank: Tuple[float, int, int, int] = (0.0, -1, -1, -1)
 
@@ -719,6 +727,13 @@ def _find_fuzzy_existing_match(
             else bool(NOTICE_TAG_RE.search(_norm_text(ex_summary)))
         )
         if ex_is_notice_tag != cand_is_notice_tag:
+            continue
+        ex_is_overdue_tag = (
+            ex["is_overdue_tag"]
+            if "is_overdue_tag" in ex
+            else bool(OVERDUE_TAG_RE.search(_norm_text(ex_summary)))
+        )
+        if ex_is_overdue_tag != cand_is_overdue_tag:
             continue
         ex_date = ex["parsed_date"] if "parsed_date" in ex else _parse_date(ex.get("date"))
         if not ex_date or abs((ex_date - cand_date).days) > max_day_delta:
@@ -784,6 +799,8 @@ def build_desired_events(
     # 0 (or negative) disables it. Notices whose date has already passed
     # relative to the run date are skipped.
     notice_days_before = min(60, _cfg_int(config.get("assignment_notice_days_before", 3), 3))
+    overdue_carryover_enabled = _cfg_bool(config.get("assignment_overdue_carryover", True), True)
+    run_date_obj = collected_dt.date()
     existing_index = existing_map or {}
 
     desired: List[Dict[str, Any]] = []
@@ -1006,6 +1023,106 @@ def build_desired_events(
                     signature=(
                         "assignment-notice", source, ext_slug or url_id,
                         notice_ev["target_date"],
+                        _normalize_for_fuzzy(f"{subject} {clean_title}"),
+                        "submitted" if submitted else "pending",
+                    ),
+                    existing_index=existing_index,
+                    claimed_sync_ids=claimed_sync_ids,
+                    claimed_signatures=claimed_signatures,
+                    claimed_external_ids=claimed_external_ids,
+                    fuzzy_threshold=fuzzy_threshold,
+                    desired=desired,
+                )
+
+        if overdue_carryover_enabled and main_claimed and due_date_obj < run_date_obj:
+            if ext_id:
+                overdue_sync_id = f"{source}:assignment-overdue:{ext_slug}"
+                overdue_stable = True
+            elif url_id:
+                overdue_sync_id = f"{source}:assignment-overdue:{url_id}"
+                overdue_stable = True
+            else:
+                overdue_sync_id = (
+                    f"{source}:assignment-overdue:"
+                    f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title))}"
+                )
+                overdue_stable = False
+            overdue_summary = (
+                f"{status_prefix}[遅れ]{tag} {subj_part}{clean_title}"
+                f"（{due_date_obj.isoformat()}締切）"
+            )
+            overdue_body = [
+                f"取得元: {'Classi' if source == 'classi' else 'ロイロノート' if source == 'loilo' else source}",
+                f"教科: {subject or '未指定'}",
+                f"提出状況: {'提出済' if submitted else '未提出'}",
+                f"提出期限: {due_date_obj.isoformat()}"
+                + (f" {due_time[0]:02d}:{due_time[1]:02d}" if due_time else "（終日）"),
+                "種別: 期限切れ未提出の繰り越し" if not submitted else "種別: 期限切れ課題（提出済）",
+            ]
+            if details:
+                overdue_body.append(f"内容: {details}")
+            if url:
+                overdue_body.append(f"URL: {url}")
+            overdue_color_id = str(colors.get("overdue_assignment") or "11")
+            overdue_ev = _make_desired_event(
+                sync_id=overdue_sync_id,
+                summary=overdue_summary,
+                body_lines=overdue_body,
+                all_day=True,
+                start=run_date_obj.isoformat(),
+                end=(run_date_obj + dt.timedelta(days=1)).isoformat(),
+                color_id=overdue_color_id,
+                has_stable_id=overdue_stable,
+                source=source,
+                kind="assignment-overdue",
+                target_date=run_date_obj.isoformat(),
+                external_id=ext_slug,
+            )
+
+            existing_overdue_sid: Optional[str] = None
+            if overdue_sync_id in existing_index:
+                existing_overdue_sid = overdue_sync_id
+            else:
+                existing_overdue_sid = _find_external_id_existing_match(
+                    overdue_ev, existing_index, claimed_sync_ids
+                )
+                if not existing_overdue_sid:
+                    existing_overdue_sid = _find_fuzzy_existing_match(
+                        overdue_ev, existing_index, claimed_sync_ids, fuzzy_threshold
+                    )
+
+            # Create a single all-day carryover event on run_date for unsubmitted
+            # overdue assignments. If submitted, never create a new one, but update
+            # an existing overdue event in place with [提出済] instead of deleting it.
+            if existing_overdue_sid is not None or not submitted:
+                if existing_overdue_sid is not None:
+                    if existing_overdue_sid != overdue_ev["sync_id"]:
+                        overdue_ev = _rebind_sync_id(overdue_ev, existing_overdue_sid)
+                    cur_ex = existing_index.get(existing_overdue_sid)
+                    if cur_ex and submitted and cur_ex.get("all_day"):
+                        overdue_ev = _make_desired_event(
+                            sync_id=overdue_ev["sync_id"],
+                            summary=overdue_ev["summary"],
+                            body_lines=overdue_ev["_body_lines"],
+                            all_day=True,
+                            start=cur_ex["start"],
+                            end=cur_ex["end"],
+                            color_id=overdue_ev["color_id"],
+                            has_stable_id=overdue_ev["has_stable_id"],
+                            source=overdue_ev["source"],
+                            kind=overdue_ev["kind"],
+                            target_date=cur_ex.get("date") or cur_ex["start"],
+                            external_id=overdue_ev.get("external_id", ""),
+                        )
+                _claim_desired_event(
+                    ev_obj=overdue_ev,
+                    fallback_sync_id=(
+                        f"{source}:assignment-overdue:"
+                        f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}"
+                    ),
+                    signature=(
+                        "assignment-overdue", source, ext_slug or url_id,
+                        overdue_ev["target_date"],
                         _normalize_for_fuzzy(f"{subject} {clean_title}"),
                         "submitted" if submitted else "pending",
                     ),
