@@ -36,6 +36,9 @@ const {
   collectOcrCandidateBuffer,
   processPendingOcrJobs,
   ocrImageBufferWithCache,
+  createLocalOcrRecognizer,
+  OVERSIZED_SENTINEL,
+  matchApiEntryForCard,
   OCR_CACHE_SCHEMA_VERSION,
   OCR_MAX_TOTAL_BYTES,
   formatSchoolRawText,
@@ -1234,4 +1237,84 @@ test('pr16 B-H1: parseLoiLoActiveBoxes does not absorb title starting with 今�
     { title: '今日の振り返り', deadline_text: '明日 22:00' },
     { title: '小テスト直し', deadline_text: '12月18日(金) 締切' },
   ]);
+});
+
+test('pr17 B-C2: matchApiEntryForCard matches by timestamp proximity and rejects >120s drift', () => {
+  const nowDate = new Date('2026-12-14T12:00:00+09:00');
+  const apiEntries = [
+    { id: 'e-extra', timestamp: '2026-12-14T08:00:00+09:00', share: { document: { id: 'doc-0' } } },
+    { id: 'e-b', timestamp: '2026-12-14T10:15:40+09:00', share: { document: { id: 'doc-b' } } },
+    { id: 'e-a', timestamp: '2026-12-14T09:30:25+09:00', share: { document: { id: 'doc-a' } } },
+    { id: 'e-far', timestamp: '2026-12-14T11:05:00+09:00', share: { document: { id: 'doc-far' } } },
+  ];
+  const used = new Set();
+  const matchA = matchApiEntryForCard({ dateText: '12月14日(月) 09:30' }, apiEntries, used, nowDate);
+  const matchB = matchApiEntryForCard({ dateText: '12月14日(月) 10:15' }, apiEntries, used, nowDate);
+  const matchFar = matchApiEntryForCard({ dateText: '12月14日(月) 11:00' }, apiEntries, used, nowDate);
+  assert.equal(matchA && matchA.share.document.id, 'doc-a');
+  assert.equal(matchB && matchB.share.document.id, 'doc-b');
+  assert.equal(matchFar, null);
+});
+
+test('pr17 B-H3: fetchImageBufferInPage returns OVERSIZED_SENTINEL and collectOcrCandidateBuffer counts skipped_size without allocating huge buffer', async () => {
+  const fakePage = {
+    async evaluate() {
+      return { ok: false, status: 200, oversized: true, byteLength: 10 * 1024 * 1024 };
+    },
+  };
+  const res = await fetchImageBufferInPage(fakePage, 'https://n.loilo.tv/img.png', {
+    maxBytes: 3 * 1024 * 1024,
+    retries: 0,
+  });
+  assert.equal(res, OVERSIZED_SENTINEL);
+  assert.equal(Buffer.isBuffer(res), false);
+
+  const pendingJobs = [];
+  const memoryBudget = { usedBytes: 0 };
+  const stats = { candidates: 0, skipped_size: 0, failed: 0 };
+  const ok = await collectOcrCandidateBuffer({
+    jobMeta: { courseTlIndex: 0, entryIdx: 0 },
+    fetchBufferFn: async () => res,
+    pendingJobs,
+    memoryBudget,
+    stats,
+  });
+  assert.equal(ok, false);
+  assert.equal(stats.skipped_size, 1);
+  assert.equal(stats.failed, 0);
+  assert.equal(pendingJobs.length, 0);
+  assert.equal(memoryBudget.usedBytes, 0);
+});
+
+test('pr17 B-H4: createLocalOcrRecognizer times out and recreates worker up to maxRestarts', async () => {
+  let created = 0;
+  let terminated = 0;
+  const recognizer = createLocalOcrRecognizer({
+    recognizeTimeoutMs: 40,
+    maxRestarts: 2,
+    createWorkerFn: async () => {
+      created += 1;
+      const id = created;
+      return {
+        async recognize() {
+          if (id === 1) {
+            return new Promise(() => {}); // hangs -> timeout
+          }
+          return { data: { text: `ok-${id}`, confidence: 92 } };
+        },
+        async terminate() {
+          terminated += 1;
+        },
+      };
+    },
+  });
+  await assert.rejects(() => recognizer.recognize(Buffer.from('img1')), /timed out/);
+  assert.equal(created, 1);
+  assert.equal(terminated, 1);
+
+  const res2 = await recognizer.recognize(Buffer.from('img2'));
+  assert.equal(created, 2);
+  assert.deepEqual(res2, { text: 'ok-2', confidence: 92 });
+  await recognizer.close();
+  assert.equal(terminated, 2);
 });

@@ -748,6 +748,162 @@ class TestPreProcessor(unittest.TestCase):
         self.assertEqual(p2.returncode, 0, msg=p2.stderr)
         self.assertFalse(record_marker.exists())
 
+    def test_pr17_failed_item_moves_to_tail_and_enters_24h_cooldown_after_3_failures(self) -> None:
+        raw_path = self.root / "raw.json"
+        cfg_path = self.root / "config.json"
+        cache_path = self.root / "cache.json"
+        out_input = self.root / "ai_input.json"
+        out_meta = self.root / "ai_meta.json"
+        out_collected = self.root / "collected.json"
+        ai_out_path = self.root / "ai_out.json"
+
+        raw_data = {
+            "run_date": "2026-12-14",
+            "classi": {
+                "status": "ok",
+                "sections": {
+                    "notification": {"text": "2026/12/14 08:00\n不良アイテムA"},
+                    "message": {"text": "2026/12/14 09:00\n正常アイテムB"},
+                },
+            },
+            "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
+        }
+        raw_path.write_text(json.dumps(raw_data, ensure_ascii=False), encoding="utf-8")
+        cfg_path.write_text(json.dumps({"max_ai_items_per_run": 1}), encoding="utf-8")
+
+        t0 = "2026-12-14T07:00:00+09:00"
+        # Run 1: item A is first in queue, sent to AI, fails (invalid/missing)
+        p1 = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw_path), "--cache", str(cache_path),
+                "--config", str(cfg_path), "--out-input", str(out_input),
+                "--out-meta", str(out_meta), "--out-collected", str(out_collected),
+                "--now", t0,
+            ).stdout
+        )
+        self.assertTrue(p1["needs_ai"])
+        in1 = json.loads(out_input.read_text(encoding="utf-8"))
+        self.assertEqual(len(in1["items"]), 1)
+        self.assertIn("不良アイテムA", in1["items"][0]["text"])
+
+        run_cli(
+            "merge", "--meta", str(out_meta), "--ai-failed",
+            "--cache", str(cache_path), "--config", str(cfg_path),
+            "--out-collected", str(out_collected), "--now", t0,
+        )
+
+        # Run 2: failed item A is moved to tail; fresh item B is picked first!
+        p2 = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw_path), "--cache", str(cache_path),
+                "--config", str(cfg_path), "--out-input", str(out_input),
+                "--out-meta", str(out_meta), "--out-collected", str(out_collected),
+                "--now", "2026-12-14T07:10:00+09:00",
+            ).stdout
+        )
+        self.assertTrue(p2["needs_ai"])
+        in2 = json.loads(out_input.read_text(encoding="utf-8"))
+        self.assertIn("正常アイテムB", in2["items"][0]["text"])
+
+        # Mark item B as succeeded
+        ai_out_path.write_text(
+            json.dumps({"results": [{"ref_id": 1, "assignments": [], "events": [], "notices": [{"title": "B連絡", "note": "ok"}]}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        run_cli(
+            "merge", "--meta", str(out_meta), "--ai-output", str(ai_out_path),
+            "--cache", str(cache_path), "--config", str(cfg_path),
+            "--out-collected", str(out_collected), "--now", "2026-12-14T07:10:00+09:00",
+        )
+
+        # Runs 3 and 4: item A fails a 2nd and 3rd time -> enters 24h cooldown
+        for ts in ("2026-12-14T07:20:00+09:00", "2026-12-14T07:30:00+09:00"):
+            prep = json.loads(
+                run_cli(
+                    "prepare", "--raw", str(raw_path), "--cache", str(cache_path),
+                    "--config", str(cfg_path), "--out-input", str(out_input),
+                    "--out-meta", str(out_meta), "--out-collected", str(out_collected),
+                    "--now", ts,
+                ).stdout
+            )
+            self.assertTrue(prep["needs_ai"])
+            run_cli(
+                "merge", "--meta", str(out_meta), "--ai-failed",
+                "--cache", str(cache_path), "--config", str(cfg_path),
+                "--out-collected", str(out_collected), "--now", ts,
+            )
+
+        cache_after = json.loads(cache_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(cache_after["failures"]), 1)
+        fail_entry = next(iter(cache_after["failures"].values()))
+        self.assertEqual(fail_entry["count"], 3)
+        self.assertIsNotNone(fail_entry["next_retry_at"])
+
+        # Within 24h cooldown (12h later): item A is skipped -> needs_ai=False
+        p_cool = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw_path), "--cache", str(cache_path),
+                "--config", str(cfg_path), "--out-input", str(out_input),
+                "--out-meta", str(out_meta), "--out-collected", str(out_collected),
+                "--now", "2026-12-14T19:30:00+09:00",
+            ).stdout
+        )
+        self.assertFalse(p_cool["needs_ai"])
+
+        # After 24h cooldown (25h later): item A is eligible again
+        p_retry = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw_path), "--cache", str(cache_path),
+                "--config", str(cfg_path), "--out-input", str(out_input),
+                "--out-meta", str(out_meta), "--out-collected", str(out_collected),
+                "--now", "2026-12-15T08:30:00+09:00",
+            ).stdout
+        )
+        self.assertTrue(p_retry["needs_ai"])
+
+    def test_pr17_compact_ai_input_and_byte_cap(self) -> None:
+        raw_path = self.root / "raw_bytes.json"
+        cfg_path = self.root / "config_bytes.json"
+        cache_path = self.root / "cache_bytes.json"
+        out_input = self.root / "ai_input_bytes.json"
+        out_meta = self.root / "ai_meta_bytes.json"
+        out_collected = self.root / "collected_bytes.json"
+
+        # 3 multibyte items (~1500 bytes each in UTF-8) with max_ai_input_bytes=2500
+        posts = "\n".join(
+            f"2026/12/14 0{i}:00\n" + ("日本語のお知らせ本文" * 50)
+            for i in range(1, 4)
+        )
+        raw_path.write_text(
+            json.dumps(
+                {
+                    "run_date": "2026-12-14",
+                    "classi": {"status": "ok", "sections": {"notification": {"text": posts}}},
+                    "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cfg_path.write_text(
+            json.dumps({"max_ai_items_per_run": 10, "max_ai_input_chars": 24000, "max_ai_input_bytes": 2500}),
+            encoding="utf-8",
+        )
+        res = json.loads(
+            run_cli(
+                "prepare", "--raw", str(raw_path), "--cache", str(cache_path),
+                "--config", str(cfg_path), "--out-input", str(out_input),
+                "--out-meta", str(out_meta), "--out-collected", str(out_collected),
+                "--now", "2026-12-14T07:00:00+09:00",
+            ).stdout
+        )
+        self.assertTrue(res["needs_ai"])
+        self.assertTrue(res["batch_truncated"])
+        raw_bytes = out_input.read_bytes()
+        self.assertLessEqual(len(raw_bytes), 2500)
+        # Compact JSON has no indentation newlines inside
+        self.assertEqual(len(raw_bytes.decode("utf-8").strip().splitlines()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

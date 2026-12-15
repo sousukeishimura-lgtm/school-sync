@@ -570,16 +570,41 @@ function saveOcrCache(cache, cacheFile = OCR_CACHE_FILE, options = {}) {
   }
 }
 
+const OVERSIZED_SENTINEL = Symbol('OVERSIZED_IMAGE');
+
 function createLocalOcrRecognizer(options = {}) {
   const langPath = options.langPath || OCR_LANG_PATH;
   const cachePath = options.cachePath || OCR_LANG_CACHE_DIR;
+  const recognizeTimeoutMs =
+    typeof options.recognizeTimeoutMs === 'number' && options.recognizeTimeoutMs > 0
+      ? options.recognizeTimeoutMs
+      : 25000;
+  const maxRestarts =
+    typeof options.maxRestarts === 'number' && options.maxRestarts >= 0
+      ? options.maxRestarts
+      : 2;
+  const createWorkerFn = typeof options.createWorkerFn === 'function' ? options.createWorkerFn : null;
   let workerPromise = null;
   let unavailable = false;
+  let restartCount = 0;
+
+  const resetWorker = async () => {
+    const prev = workerPromise;
+    workerPromise = null;
+    if (!prev) return;
+    const worker = await prev.catch(() => null);
+    if (worker && typeof worker.terminate === 'function') {
+      await worker.terminate().catch(() => {});
+    }
+  };
 
   const getWorker = async () => {
     if (unavailable) return null;
     if (!workerPromise) {
       workerPromise = (async () => {
+        if (createWorkerFn) {
+          return createWorkerFn();
+        }
         if (!fs.existsSync(path.join(langPath, 'jpn.traineddata.gz'))) {
           unavailable = true;
           return null;
@@ -606,21 +631,37 @@ function createLocalOcrRecognizer(options = {}) {
       if (!worker) {
         throw new Error('local OCR worker unavailable');
       }
-      const res = await worker.recognize(buffer);
-      const text = res && res.data && res.data.text ? res.data.text : '';
-      const confidence =
-        res && res.data && typeof res.data.confidence === 'number'
-          ? Math.round(res.data.confidence)
-          : null;
-      return { text, confidence };
+      let timer = null;
+      try {
+        const res = await Promise.race([
+          worker.recognize(buffer),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error(`local OCR recognize timed out after ${recognizeTimeoutMs}ms`));
+            }, recognizeTimeoutMs);
+            if (typeof timer.unref === 'function') timer.unref();
+          }),
+        ]);
+        const text = res && res.data && res.data.text ? res.data.text : '';
+        const confidence =
+          res && res.data && typeof res.data.confidence === 'number'
+            ? Math.round(res.data.confidence)
+            : null;
+        return { text, confidence };
+      } catch (err) {
+        await resetWorker();
+        if (restartCount < maxRestarts) {
+          restartCount += 1;
+        } else {
+          unavailable = true;
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     },
     async close() {
-      if (!workerPromise) return;
-      const worker = await workerPromise.catch(() => null);
-      if (worker && typeof worker.terminate === 'function') {
-        await worker.terminate().catch(() => {});
-      }
-      workerPromise = null;
+      await resetWorker();
     },
   };
 }
@@ -729,8 +770,8 @@ async function fetchImageBufferInPage(
       );
 
       if (res && res.oversized) {
-        // Small sentinel just over the limit; caller counts it as size-skip.
-        return Buffer.alloc(maxBytes + 1);
+        // Lightweight sentinel without allocating a multi-MB dummy Buffer.
+        return OVERSIZED_SENTINEL;
       }
       if (res && res.ok && res.base64) {
         return Buffer.from(res.base64, 'base64');
@@ -778,6 +819,10 @@ async function collectOcrCandidateBuffer({
   }
   try {
     const buf = await fetchBufferFn();
+    if (buf === OVERSIZED_SENTINEL) {
+      if (stats) stats.skipped_size = (stats.skipped_size || 0) + 1;
+      return false;
+    }
     if (!Buffer.isBuffer(buf) || buf.length === 0) {
       if (stats) stats.failed = (stats.failed || 0) + 1;
       return false;
@@ -1078,6 +1123,30 @@ function isClassiHost(url) {
   const h = urlHost(url);
   return h === 'classi.jp' || h.endsWith('.classi.jp');
 }
+function matchApiEntryForCard(card, apiEntries, usedIndices = null, nowDate = new Date(), maxDiffMs = 120000) {
+  if (!card || !Array.isArray(apiEntries) || apiEntries.length === 0) return null;
+  const cardMs = parseTimelineDateMs(card.dateText, nowDate);
+  if (!cardMs) return null;
+  let bestIdx = -1;
+  let bestDiff = Infinity;
+  for (let i = 0; i < apiEntries.length; i++) {
+    if (usedIndices && usedIndices.has(i)) continue;
+    const entry = apiEntries[i];
+    const entryMs = Date.parse(entry && entry.timestamp ? entry.timestamp : '');
+    if (!Number.isFinite(entryMs)) continue;
+    const diff = Math.abs(entryMs - cardMs);
+    if (diff <= maxDiffMs && diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0) return null;
+  if (usedIndices && typeof usedIndices.add === 'function') {
+    usedIndices.add(bestIdx);
+  }
+  return apiEntries[bestIdx];
+}
+
 function isLoiloHost(url) {
   const h = urlHost(url);
   return h === 'loilonote.app' || h.endsWith('.loilonote.app') || h === 'loilo.tv' || h.endsWith('.loilo.tv');
@@ -1631,6 +1700,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
   const onLoiloApiResponse = async (res) => {
     try {
       const u = res.url();
+      if (!isLoiloHost(u)) return;
       const m = u.match(/\/api\/courses\/(\d+)\/timeline_entries/);
       if (m && res.status() === 200) {
         const d = await res.json().catch(() => null);
@@ -1893,6 +1963,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
           }
         );
 
+        const usedApiIndices = new Set();
         for (let cardPos = 0; cardPos < recentCards.length; cardPos++) {
           const card = recentCards[cardPos];
           const descLines = String(card.desc || '')
@@ -1907,7 +1978,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
 
           // Phase 3 (分岐A): まず .lnfragment JSON 元テキスト・PDFテキスト層の直抜きを試行
           let gotDirectContent = false;
-          const apiEntry = apiEntries[cardPos];
+          const apiEntry = matchApiEntryForCard(card, apiEntries, usedApiIndices);
           const docId = apiEntry && apiEntry.share && apiEntry.share.document && apiEntry.share.document.id;
           if (OCR_ENABLED && docId && loiloAuthToken) {
             const directRes = await extractDirectCardContent({
@@ -2275,10 +2346,25 @@ function startLocalProxyRelay(upstreamProxy) {
         upstreamRes.pipe(clientRes);
       }
     );
+    upstreamReq.setTimeout(15000, () => {
+      upstreamReq.destroy(Object.assign(new Error('upstream HTTP timeout'), { code: 'ETIMEDOUT' }));
+    });
+    const abortUpstream = () => {
+      if (!upstreamReq.destroyed) {
+        upstreamReq.destroy();
+      }
+    };
+    clientReq.on('aborted', abortUpstream);
+    clientRes.on('close', () => {
+      if (!clientRes.writableEnded) {
+        abortUpstream();
+      }
+    });
     upstreamReq.on('error', (err) => {
+      if (clientRes.destroyed || clientRes.writableEnded) return;
       console.error(`WARN: [proxy-relay] upstream HTTP error: ${err.code || 'UPSTREAM_ERROR'}`);
       if (!clientRes.headersSent) {
-        clientRes.writeHead(502);
+        clientRes.writeHead(err && err.code === 'ETIMEDOUT' ? 504 : 502);
       }
       clientRes.end();
     });
@@ -2683,6 +2769,9 @@ module.exports = {
   collectOcrCandidateBuffer,
   processPendingOcrJobs,
   ocrImageBufferWithCache,
+  createLocalOcrRecognizer,
+  OVERSIZED_SENTINEL,
+  matchApiEntryForCard,
   OCR_CACHE_SCHEMA_VERSION,
   OCR_MAX_TOTAL_BYTES,
   formatSchoolRawText,

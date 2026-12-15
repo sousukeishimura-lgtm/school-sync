@@ -22,10 +22,14 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
+import sys
+import tempfile
+import time
 import unicodedata
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 SYNC_ID_RE = re.compile(r"^\[school-sync-id:\s*([^\]]+)\]\s*$", re.MULTILINE)
@@ -36,6 +40,40 @@ TITLE_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
 KNOWN_TAG_RE = re.compile(r"\[(?:提出済|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)\]\s*", re.IGNORECASE)
 FUZZY_NOISE_RE = re.compile(r"[\s\-_/・、。,.!！?？:：;；()（）「」『』【】\[\]の]+")
 HEX_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
+AUTH_ERROR_RE = re.compile(
+    r"needs authentication|no credentials found|\"status\"\s*:\s*\"not_connected\"|"
+    r"not_connected|insufficientPermissions|invalid_grant|unauthenticated|"
+    r"\b401\b|\b403\b.*(?:forbidden|permission|auth)",
+    re.IGNORECASE,
+)
+RETRYABLE_ERROR_RE = re.compile(
+    r"\b(?:429|500|502|503|504)\b|rate[ -]?limit|too many requests|"
+    r"quota exceeded|temporarily unavailable|backendError|internalError",
+    re.IGNORECASE,
+)
+NOT_FOUND_RE = re.compile(
+    r"\b(?:404|410)\b|not found|notFound|resource has been deleted|gone",
+    re.IGNORECASE,
+)
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+        os.chmod(path, mode)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 VOLATILE_QUERY_KEYS = {
     "token",
@@ -814,47 +852,71 @@ def build_desired_events(
                     f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title))}"
                 )
                 notice_stable = False
-            # Skip notices already in the past. For submitted assignments,
-            # only update a notice that already exists (marking it submitted)
-            # instead of creating a new one.
+            notice_summary = (
+                f"{status_prefix}[告知・{notice_days_before}日前]{tag} {subj_part}{clean_title}"
+                f"（{due_date_obj.isoformat()}締切）"
+            )
+            notice_body = [
+                f"取得元: {'Classi' if source == 'classi' else 'ロイロノート' if source == 'loilo' else source}",
+                f"教科: {subject or '未指定'}",
+                f"提出状況: {'提出済' if submitted else '未提出'}",
+                f"提出期限: {due_date_obj.isoformat()}"
+                + (f" {due_time[0]:02d}:{due_time[1]:02d}" if due_time else "（終日）"),
+                f"告知: 締切{notice_days_before}日前",
+            ]
+            if details:
+                notice_body.append(f"内容: {details}")
+            if url:
+                notice_body.append(f"URL: {url}")
+            notice_ev = _make_desired_event(
+                sync_id=notice_sync_id,
+                summary=notice_summary,
+                body_lines=notice_body,
+                all_day=True,
+                start=notice_date_obj.isoformat(),
+                end=(notice_date_obj + dt.timedelta(days=1)).isoformat(),
+                color_id=color_id,
+                has_stable_id=notice_stable,
+                source=source,
+                kind="assignment-notice",
+                target_date=notice_date_obj.isoformat(),
+                external_id=ext_slug,
+            )
+
+            existing_notice_sid: Optional[str] = None
+            if notice_sync_id in existing_index:
+                existing_notice_sid = notice_sync_id
+            else:
+                existing_notice_sid = _find_external_id_existing_match(
+                    notice_ev, existing_index, claimed_sync_ids
+                )
+                if not existing_notice_sid:
+                    existing_notice_sid = _find_fuzzy_existing_match(
+                        notice_ev, existing_index, claimed_sync_ids, fuzzy_threshold
+                    )
+
+            # Skip notices already in the past unless an existing notice matches.
+            # For submitted assignments, only update a notice that already exists
+            # (marking it submitted) instead of creating a new one.
             if (
-                notice_sync_id in existing_index
+                existing_notice_sid is not None
                 or (
                     notice_date_obj >= collected_dt.date()
                     and (not window_start or notice_date_obj >= window_start)
                     and not submitted
                 )
             ):
-                notice_summary = (
-                    f"{status_prefix}[告知・{notice_days_before}日前]{tag} {subj_part}{clean_title}"
-                    f"（{due_date_obj.isoformat()}締切）"
-                )
-                notice_body = [
-                    f"取得元: {'Classi' if source == 'classi' else 'ロイロノート' if source == 'loilo' else source}",
-                    f"教科: {subject or '未指定'}",
-                    f"提出状況: {'提出済' if submitted else '未提出'}",
-                    f"提出期限: {due_date_obj.isoformat()}"
-                    + (f" {due_time[0]:02d}:{due_time[1]:02d}" if due_time else "（終日）"),
-                    f"告知: 締切{notice_days_before}日前",
-                ]
-                if details:
-                    notice_body.append(f"内容: {details}")
-                if url:
-                    notice_body.append(f"URL: {url}")
-                notice_ev = _make_desired_event(
-                    sync_id=notice_sync_id,
-                    summary=notice_summary,
-                    body_lines=notice_body,
-                    all_day=True,
-                    start=notice_date_obj.isoformat(),
-                    end=(notice_date_obj + dt.timedelta(days=1)).isoformat(),
-                    color_id=color_id,
-                    has_stable_id=notice_stable,
-                    source=source,
-                    kind="assignment-notice",
-                    target_date=notice_date_obj.isoformat(),
-                    external_id=ext_slug,
-                )
+                if existing_notice_sid is not None:
+                    if existing_notice_sid != notice_ev["sync_id"]:
+                        notice_ev = _rebind_sync_id(notice_ev, existing_notice_sid)
+                    cur_ex = existing_index.get(existing_notice_sid)
+                    # If a deadline moved earlier so the new notice date is in the past,
+                    # suppress past-date replace and update the existing notice in place.
+                    if cur_ex and notice_date_obj < collected_dt.date() and cur_ex.get("all_day"):
+                        notice_ev = dict(notice_ev)
+                        notice_ev["start"] = cur_ex["start"]
+                        notice_ev["end"] = cur_ex["end"]
+                        notice_ev["target_date"] = cur_ex.get("date") or cur_ex["start"]
                 _claim_desired_event(
                     ev_obj=notice_ev,
                     fallback_sync_id=(
@@ -863,7 +925,7 @@ def build_desired_events(
                     ),
                     signature=(
                         "assignment-notice", source, ext_slug or url_id,
-                        notice_date_obj.isoformat(),
+                        notice_ev["target_date"],
                         _normalize_for_fuzzy(f"{subject} {clean_title}"),
                         "submitted" if submitted else "pending",
                     ),
@@ -1332,6 +1394,147 @@ def render_shell_commands(plan: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _is_delete_command(action_type: str, argv: List[str]) -> bool:
+    if action_type == "delete":
+        return True
+    return any(tok in ("delete", "calendar.events.delete") for tok in argv)
+
+
+def _is_auth_error_blob(stdout: str, stderr: str) -> bool:
+    blob = f"{stdout}\n{stderr}"
+    if AUTH_ERROR_RE.search(blob):
+        return True
+    s = (stdout or "").strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict) and obj.get("status") == "not_connected":
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def execute_sync_plan(
+    plan: Dict[str, Any],
+    *,
+    runner: Optional[Callable[[List[str]], Any]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_retries: int = 2,
+) -> Dict[str, Any]:
+    """Execute sync_plan.json actions with per-action retry, 404 delete tolerance, and auth abort."""
+    if runner is None:
+        def _default_runner(argv: List[str]) -> Any:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        runner = _default_runner
+
+    executed_actions = 0
+    succeeded_actions = 0
+    retries = 0
+    tolerated_404 = 0
+    aborted_auth = False
+    failures: List[Dict[str, Any]] = []
+
+    for item in plan.get("actions", []):
+        if not isinstance(item, dict):
+            continue
+        commands = item.get("commands") or []
+        if not commands:
+            continue
+        action_type = str(item.get("action") or "")
+        sync_id = str(item.get("sync_id") or "")
+        executed_actions += 1
+        action_ok = True
+
+        for argv in commands:
+            if not isinstance(argv, list) or not argv:
+                continue
+            is_del = _is_delete_command(action_type, argv)
+            cmd_ok = False
+            last_rc = -1
+            last_err = ""
+
+            for attempt in range(max_retries + 1):
+                try:
+                    proc = runner([str(a) for a in argv])
+                    rc = int(getattr(proc, "returncode", 1))
+                    stdout = str(getattr(proc, "stdout", "") or "")
+                    stderr = str(getattr(proc, "stderr", "") or "")
+                except Exception as exc:
+                    rc = -1
+                    stdout = ""
+                    stderr = f"{type(exc).__name__}: {exc}"
+
+                blob = f"{stdout}\n{stderr}".strip()
+                last_rc = rc
+                last_err = (stderr or stdout).strip()[:300]
+
+                if _is_auth_error_blob(stdout, stderr):
+                    if stderr.strip():
+                        print(stderr.strip(), file=sys.stderr)
+                    elif stdout.strip():
+                        print(stdout.strip(), file=sys.stderr)
+                    aborted_auth = True
+                    action_ok = False
+                    failures.append(
+                        {
+                            "action": action_type,
+                            "sync_id": sync_id,
+                            "returncode": rc,
+                            "reason": "auth_error",
+                            "error": last_err,
+                        }
+                    )
+                    break
+
+                if rc == 0:
+                    cmd_ok = True
+                    break
+
+                if is_del and NOT_FOUND_RE.search(blob):
+                    tolerated_404 += 1
+                    cmd_ok = True
+                    break
+
+                if attempt < max_retries and RETRYABLE_ERROR_RE.search(blob):
+                    retries += 1
+                    sleep_fn(float(1 << attempt))
+                    continue
+
+                if stderr.strip():
+                    print(stderr.strip(), file=sys.stderr)
+                action_ok = False
+                failures.append(
+                    {
+                        "action": action_type,
+                        "sync_id": sync_id,
+                        "returncode": last_rc,
+                        "reason": "command_failed",
+                        "error": last_err,
+                    }
+                )
+                break
+
+            if aborted_auth or not cmd_ok:
+                break
+
+        if action_ok:
+            succeeded_actions += 1
+        if aborted_auth:
+            break
+
+    return {
+        "ok": (not aborted_auth) and len(failures) == 0,
+        "aborted_auth": aborted_auth,
+        "executed_actions": executed_actions,
+        "succeeded_actions": succeeded_actions,
+        "failed_actions": len(failures),
+        "retries": retries,
+        "tolerated_404": tolerated_404,
+        "failures": failures,
+    }
+
+
 def format_3lines_summary(data_dir: Path) -> str:
     col_path = data_dir / "collected.json"
     plan_path = data_dir / "sync_plan.json"
@@ -1499,8 +1702,7 @@ def record_synced_state(data_dir: Path, config: Dict[str, Any], now_jst: Optiona
         "summary_date": window["summary_date"],
         "synced_at": window["now_jst"],
     }
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(state_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", mode=0o600)
     return payload
 
 
@@ -1516,7 +1718,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--summarize-run", action="store_true", help="Print a one-line notification summary for the latest run")
     parser.add_argument("--check-unchanged", action="store_true", help="Exit 0 if raw_scrape content_hash & summary_date are unchanged, else exit 1")
     parser.add_argument("--record-synced", action="store_true", help="Record current raw_scrape content_hash & summary_date as synced")
+    parser.add_argument("--execute-plan", type=Path, default=None, help="Execute a sync_plan.json with per-action retry and 404 delete tolerance")
     args = parser.parse_args(argv)
+
+    if args.execute_plan is not None:
+        plan = json.loads(args.execute_plan.read_text(encoding="utf-8"))
+        report = execute_sync_plan(plan)
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report["ok"] else 1
 
     config = json.loads(args.config.read_text(encoding="utf-8"))
     data_dir = args.collected.parent
@@ -1548,9 +1757,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     existing_events = _extract_existing_events(json.loads(existing_raw)) if existing_raw else []
 
     plan = compute_sync_plan(collected, existing_events, config)
-    args.out_plan.parent.mkdir(parents=True, exist_ok=True)
-    args.out_plan.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    args.out_sh.write_text(render_shell_commands(plan), encoding="utf-8")
+    _atomic_write_text(args.out_plan, json.dumps(plan, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    _atomic_write_text(args.out_sh, render_shell_commands(plan), mode=0o600)
 
     print(json.dumps({"ok": True, "counts": plan["counts"], "out_plan": str(args.out_plan), "out_sh": str(args.out_sh)}, ensure_ascii=False))
     return 0
