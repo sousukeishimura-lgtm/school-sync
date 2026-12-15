@@ -244,9 +244,18 @@ if [ -f "$TIMETABLE_FILE" ]; then
 fi
 
 PREP_JSON="$("$PYTHON_BIN" "$REPO_DIR/pre_processor.py" "${PREP_ARGS[@]}")"
-NEEDS_AI="$("$PYTHON_BIN" -c 'import json,sys; print(1 if json.loads(sys.stdin.read()).get("needs_ai") else 0)' <<< "$PREP_JSON")"
-AI_INPUT_CHARS="$("$PYTHON_BIN" -c 'import json,sys; print(int(json.loads(sys.stdin.read()).get("ai_input_chars", 0)))' <<< "$PREP_JSON")"
-BATCH_TRUNCATED="$("$PYTHON_BIN" -c 'import json,sys; print(1 if json.loads(sys.stdin.read()).get("batch_truncated") else 0)' <<< "$PREP_JSON")"
+IFS=$'\t' read -r NEEDS_AI AI_INPUT_CHARS BATCH_TRUNCATED < <(
+  "$PYTHON_BIN" -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+print(
+    1 if d.get("needs_ai") else 0,
+    int(d.get("ai_input_chars", 0)),
+    1 if d.get("batch_truncated") else 0,
+    sep="\t",
+)
+' <<< "$PREP_JSON"
+)
 
 if [ "$NEEDS_AI" -eq 0 ]; then
   if [ "$BATCH_TRUNCATED" -eq 1 ]; then

@@ -1107,6 +1107,114 @@ class TestSyncPlanner(unittest.TestCase):
         self.assertEqual(len(soji), 1)
         self.assertEqual(soji[0]["action"], "create")
 
+    def test_execute_plan_401_in_success_json_not_auth_error(self) -> None:
+        from types import SimpleNamespace
+
+        calls = []
+
+        def fake_runner(argv):
+            calls.append(argv)
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"id":"evt1","summary":"[行事] 401教室で説明会"}',
+                stderr="",
+            )
+
+        plan = {
+            "actions": [
+                {"action": "create", "sync_id": "s1", "commands": [["gcalendar", "create", "--summary", "[行事] 401教室で説明会"]]},
+                {"action": "create", "sync_id": "s2", "commands": [["gcalendar", "create", "--summary", "次の予定"]]},
+            ]
+        }
+        rep = sync_planner.execute_sync_plan(plan, runner=fake_runner, sleep_fn=lambda _: None)
+        self.assertTrue(rep["ok"])
+        self.assertFalse(rep["aborted_auth"])
+        self.assertEqual(rep["succeeded_actions"], 2)
+        self.assertEqual(len(calls), 2)
+
+    def test_execute_plan_not_connected_with_rc0_aborts_auth(self) -> None:
+        from types import SimpleNamespace
+
+        calls = []
+
+        def fake_runner(argv):
+            calls.append(argv)
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"status":"not_connected"}',
+                stderr="",
+            )
+
+        plan = {
+            "actions": [
+                {"action": "create", "sync_id": "s1", "commands": [["gcalendar", "create", "--summary", "A"]]},
+                {"action": "create", "sync_id": "s2", "commands": [["gcalendar", "create", "--summary", "B"]]},
+            ]
+        }
+        rep = sync_planner.execute_sync_plan(plan, runner=fake_runner, sleep_fn=lambda _: None)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(rep["aborted_auth"])
+        self.assertEqual(rep["succeeded_actions"], 0)
+        self.assertEqual(len(calls), 1)
+
+    def test_past_date_notice_suppress_replace_is_idempotent(self) -> None:
+        existing_moved = [
+            {
+                "id": "ev-notice-moved",
+                "summary": "[告知・3日前][ロイロ課題] 数学Ⅰ 演習問題（2026-12-18締切）",
+                "description": "取得元: ロイロノート\n[school-sync-id: loilo:assignment-notice:sub-999]\n[school-sync-hash: oldhash2]",
+                "start": {"date": "2026-12-15"},
+                "end": {"date": "2026-12-16"},
+            }
+        ]
+        collected_moved = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo",
+                    "external_id": "sub-999",
+                    "subject": "数学Ⅰ",
+                    "title": "演習問題",
+                    "due_date": "2026-12-16",  # 3 days before = 2026-12-13 < 2026-12-14
+                    "submitted": False,
+                }
+            ],
+            "events": [],
+            "notices": [],
+        }
+
+        plan1 = sync_planner.compute_sync_plan(collected_moved, existing_moved, SAMPLE_CONFIG)
+        notice_acts1 = [a for a in plan1["actions"] if ":assignment-notice:" in a.get("sync_id", "")]
+        self.assertEqual(len(notice_acts1), 1)
+        self.assertEqual(notice_acts1[0]["action"], "update")
+        self.assertEqual(plan1["counts"]["replace"], 0)
+
+        # Reflect the updated event payload from the emitted update command into existing
+        argv = notice_acts1[0]["commands"][0]
+        updated_ev = dict(existing_moved[0])
+        if "--json" in argv:
+            body = json.loads(argv[argv.index("--json") + 1])
+            updated_ev["summary"] = body["summary"]
+            updated_ev["description"] = body["description"]
+            if "colorId" in body:
+                updated_ev["colorId"] = body["colorId"]
+        else:
+            if "--summary" in argv:
+                updated_ev["summary"] = argv[argv.index("--summary") + 1]
+            if "--description" in argv:
+                updated_ev["description"] = argv[argv.index("--description") + 1]
+            if "--color-id" in argv:
+                updated_ev["colorId"] = argv[argv.index("--color-id") + 1]
+
+        plan2 = sync_planner.compute_sync_plan(collected_moved, [updated_ev], SAMPLE_CONFIG)
+        notice_acts2 = [a for a in plan2["actions"] if ":assignment-notice:" in a.get("sync_id", "")]
+        self.assertEqual(len(notice_acts2), 1)
+        self.assertEqual(notice_acts2[0]["action"], "skip")
+        self.assertEqual(plan2["counts"]["update"], 0)
+        self.assertEqual(plan2["counts"]["replace"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
