@@ -710,6 +710,162 @@ class TestSyncPlanner(unittest.TestCase):
             sync_planner._extract_existing_events({"items": [{"id": "1"}], "nextPageToken": "tok-2"})
         self.assertEqual(sync_planner._extract_existing_events({"items": [{"id": "1"}]}), [{"id": "1"}])
 
+    def test_pr17_notice_fuzzy_submitted_update_and_no_past_replace(self) -> None:
+        # Part A: Existing 3-day notice matched via fuzzy (different hash sync_id),
+        # assignment becomes submitted=True -> existing notice updated to [提出済]
+        existing_fuzzy = [
+            {
+                "id": "ev-notice-fuzzy",
+                "summary": "[告知・3日前][Classi課題] 英語 単語テスト範囲確認（2026-12-20締切）",
+                "description": "取得元: Classi\n[school-sync-id: classi:assignment-notice:aaaaaaaaaaaa]\n[school-sync-hash: oldhash]",
+                "start": {"date": "2026-12-17"},
+                "end": {"date": "2026-12-18"},
+            }
+        ]
+        collected_sub = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "classi",
+                    "subject": "英語",
+                    "title": "単語テスト範囲確認プリント",
+                    "due_date": "2026-12-20",
+                    "submitted": True,
+                }
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan_a = sync_planner.compute_sync_plan(collected_sub, existing_fuzzy, SAMPLE_CONFIG)
+        notice_actions_a = [a for a in plan_a["actions"] if ":assignment-notice:" in a.get("sync_id", "")]
+        self.assertEqual(len(notice_actions_a), 1)
+        self.assertEqual(notice_actions_a[0]["action"], "update")
+        self.assertEqual(notice_actions_a[0]["event_id"], "ev-notice-fuzzy")
+        self.assertIn("[提出済]", notice_actions_a[0]["summary"])
+
+        # Part B: Deadline moved earlier so new 3-day notice date (2026-12-13) is in the past
+        # relative to run_date (2026-12-14) -> suppress past-date replace, emit update only
+        existing_moved = [
+            {
+                "id": "ev-notice-moved",
+                "summary": "[告知・3日前][ロイロ課題] 数学Ⅰ 演習問題（2026-12-18締切）",
+                "description": "取得元: ロイロノート\n[school-sync-id: loilo:assignment-notice:sub-999]\n[school-sync-hash: oldhash2]",
+                "start": {"date": "2026-12-15"},
+                "end": {"date": "2026-12-16"},
+            }
+        ]
+        collected_moved = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo",
+                    "external_id": "sub-999",
+                    "subject": "数学Ⅰ",
+                    "title": "演習問題",
+                    "due_date": "2026-12-16",  # 3 days before = 2026-12-13 < 2026-12-14
+                    "submitted": False,
+                }
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan_b = sync_planner.compute_sync_plan(collected_moved, existing_moved, SAMPLE_CONFIG)
+        notice_actions_b = [a for a in plan_b["actions"] if ":assignment-notice:" in a.get("sync_id", "")]
+        self.assertEqual(len(notice_actions_b), 1)
+        self.assertEqual(notice_actions_b[0]["action"], "update")
+        self.assertEqual(notice_actions_b[0]["event_id"], "ev-notice-moved")
+        self.assertEqual(plan_b["counts"]["replace"], 0)
+
+    def test_pr17_execute_plan_retries_429_tolerates_delete_404_and_aborts_on_auth(self) -> None:
+        from types import SimpleNamespace
+
+        # Case 1: 429 retried and succeeds; delete 404 tolerated
+        calls = []
+        state = {"create_attempts": 0}
+
+        def fake_runner(argv):
+            calls.append(argv)
+            if "create" in argv:
+                state["create_attempts"] += 1
+                if state["create_attempts"] == 1:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 429 Too Many Requests")
+                return SimpleNamespace(returncode=0, stdout='{"id":"new-1"}', stderr="")
+            if "delete" in argv:
+                return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 404 Not Found")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        plan = {
+            "actions": [
+                {"action": "skip", "sync_id": "s0", "commands": []},
+                {"action": "create", "sync_id": "s1", "commands": [["gcalendar", "create", "--summary", "A"]]},
+                {"action": "delete", "sync_id": "s2", "commands": [["gcalendar", "delete", "--event-id", "e1"]]},
+            ]
+        }
+        rep = sync_planner.execute_sync_plan(plan, runner=fake_runner, sleep_fn=lambda _: None)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["retries"], 1)
+        self.assertEqual(rep["tolerated_404"], 1)
+        self.assertEqual(rep["succeeded_actions"], 2)
+        self.assertEqual(len(calls), 3)
+
+        # Case 2: Auth error aborts immediately without executing subsequent actions
+        auth_calls = []
+
+        def auth_fail_runner(argv):
+            auth_calls.append(argv)
+            return SimpleNamespace(returncode=1, stdout='{"status":"not_connected"}', stderr="needs authentication")
+
+        plan2 = {
+            "actions": [
+                {"action": "create", "sync_id": "s1", "commands": [["gcalendar", "create", "--summary", "A"]]},
+                {"action": "create", "sync_id": "s2", "commands": [["gcalendar", "create", "--summary", "B"]]},
+            ]
+        }
+        rep2 = sync_planner.execute_sync_plan(plan2, runner=auth_fail_runner, sleep_fn=lambda _: None)
+        self.assertFalse(rep2["ok"])
+        self.assertTrue(rep2["aborted_auth"])
+        self.assertEqual(len(auth_calls), 1)
+
+    def test_pr17_atomic_writes_have_0600_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg_path = d / "config.json"
+            col_path = d / "collected.json"
+            ex_path = d / "existing.json"
+            raw_path = d / "raw_scrape.json"
+            out_plan = d / "sync_plan.json"
+            out_sh = d / "sync_commands.sh"
+
+            cfg_path.write_text(json.dumps(SAMPLE_CONFIG), encoding="utf-8")
+            col_path.write_text(json.dumps({
+                "collected_at": "2026-12-14T07:00:00+09:00",
+                "run_date": "2026-12-14",
+                "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+                "assignments": [], "events": [], "notices": [],
+            }), encoding="utf-8")
+            ex_path.write_text("[]", encoding="utf-8")
+            raw_path.write_text(json.dumps({
+                "content_hash": "h123",
+                "classi": {"status": "ok"},
+                "loilo": {"status": "ok"},
+            }), encoding="utf-8")
+
+            rc = sync_planner.main([
+                "--config", str(cfg_path),
+                "--collected", str(col_path),
+                "--existing", str(ex_path),
+                "--out-plan", str(out_plan),
+                "--out-sh", str(out_sh),
+            ])
+            self.assertEqual(rc, 0)
+            sync_planner.record_synced_state(d, SAMPLE_CONFIG)
+            for p in (out_plan, out_sh, d / "last_synced_state.json"):
+                self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

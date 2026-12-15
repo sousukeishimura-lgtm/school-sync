@@ -68,5 +68,10 @@ if [ -f "$LOG_DIR/latest.log" ]; then
   grep -E '^METRICS:' "$LOG_DIR/latest.log" | tail -n 3 || echo "  (none)"
   echo "latest_error_lines_count: $(grep -ciE '^ERROR:' "$LOG_DIR/latest.log" || true)"
 fi
-ERR_COUNT="$(find "$LOG_DIR" -maxdepth 1 -name 'error_*.log' 2>/dev/null | wc -l | tr -d ' ')"
+if [ -d "$LOG_DIR" ]; then
+  ERR_COUNT="$(find "$LOG_DIR" -maxdepth 1 -name 'error_*.log' 2>/dev/null | wc -l | tr -d ' ' || true)"
+  ERR_COUNT="${ERR_COUNT:-0}"
+else
+  ERR_COUNT=0
+fi
 echo "error_log_files: ${ERR_COUNT}"

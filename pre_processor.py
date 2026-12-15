@@ -30,7 +30,11 @@ DEFAULT_CACHE_MAX_ITEMS = 500
 DEFAULT_MAX_ITEM_CHARS = 800
 DEFAULT_MAX_AI_ITEMS_PER_RUN = 25
 DEFAULT_MAX_AI_INPUT_CHARS = 24000
+DEFAULT_MAX_AI_INPUT_BYTES = 80000
 DEFAULT_EVENING_ROLLOVER_HOUR = 18
+FAILURE_RETENTION_DAYS = 7
+FAILURE_COOLDOWN_THRESHOLD = 3
+FAILURE_COOLDOWN_HOURS = 24
 
 NON_SUBJECT_SECTIONS = {
     "home", "notification", "questionnaire", "webtest",
@@ -101,13 +105,16 @@ def compute_summary_date(now: dt.datetime, rollover_hour: int) -> str:
     return target.isoformat()
 
 
-def atomic_write_json(path: Path, data: Any) -> None:
+def atomic_write_json(path: Path, data: Any, *, compact: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(path.parent))
     try:
         os.chmod(tmp_name, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            if compact:
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+            else:
+                json.dump(data, f, ensure_ascii=False, indent=2)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
@@ -440,7 +447,29 @@ def prune_cache(cache: dict[str, Any], now: dt.datetime, ttl_days: int, max_item
         for old_k in sorted_keys[: len(kept) - max_items]:
             del kept[old_k]
 
-    return {"schemaVersion": SCHEMA_VERSION, "entries": kept}
+    raw_failures = cache.get("failures", {})
+    if not isinstance(raw_failures, dict):
+        raw_failures = {}
+    failure_cutoff = now - dt.timedelta(days=FAILURE_RETENTION_DAYS)
+    kept_failures: dict[str, dict[str, Any]] = {}
+    for fk, fv in raw_failures.items():
+        if not isinstance(fv, dict):
+            continue
+        ts_str = fv.get("lastFailedAt", "")
+        try:
+            fts = dt.datetime.fromisoformat(str(ts_str))
+            if fts.tzinfo is None:
+                fts = fts.replace(tzinfo=JST)
+        except Exception:
+            continue
+        if fts > now:
+            fts = now
+            fv = dict(fv)
+            fv["lastFailedAt"] = now.isoformat()
+        if fts >= failure_cutoff:
+            kept_failures[fk] = fv
+
+    return {"schemaVersion": SCHEMA_VERSION, "entries": kept, "failures": kept_failures}
 
 
 def _resolve_month_day(month: int, day: int, base_date: dt.date) -> str | None:
@@ -880,6 +909,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     max_chars = min(4000, max(100, _cfg_int(config.get("max_item_chars", DEFAULT_MAX_ITEM_CHARS), DEFAULT_MAX_ITEM_CHARS)))
     max_ai_items = _cfg_int(config.get("max_ai_items_per_run", DEFAULT_MAX_AI_ITEMS_PER_RUN), DEFAULT_MAX_AI_ITEMS_PER_RUN)
     max_ai_input_chars = max(1000, _cfg_int(config.get("max_ai_input_chars", DEFAULT_MAX_AI_INPUT_CHARS), DEFAULT_MAX_AI_INPUT_CHARS))
+    max_ai_input_bytes = max(2000, _cfg_int(config.get("max_ai_input_bytes", DEFAULT_MAX_AI_INPUT_BYTES), DEFAULT_MAX_AI_INPUT_BYTES))
     aliases = config.get("subject_aliases") if isinstance(config.get("subject_aliases"), dict) else {}
     config_fingerprint = hashlib.sha256(
         json.dumps({"aliases": aliases, "max_chars": max_chars}, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -894,6 +924,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     loaded_cache = load_json_safe(cache_path, {})
     cache = prune_cache(loaded_cache if isinstance(loaded_cache, dict) else {}, now, ttl_days, max_items)
     entries = cache["entries"]
+    failures = cache.get("failures", {})
 
     bypassed_assignments, unstructured_items = extract_items_from_raw(raw, base_date=base_date, aliases=aliases)
 
@@ -905,10 +936,14 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     cached_count = 0
     ai_chars_budget = 0
+    ai_bytes_budget = len(
+        json.dumps({"today_jst": now.date().isoformat(), "items": []}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
     batch_truncated = False
 
     seen_hashes: set[str] = set()
-    for item in unstructured_items:
+    pending_unstructured: list[tuple[int, int, int, str, dict[str, Any]]] = []
+    for orig_idx, item in enumerate(unstructured_items):
         item_hash = compute_item_hash(
             item["source"], item["subject"], item["text"], item.get("external_id", ""),
             str(item.get("posted_at", "")), str(item.get("url", "")),
@@ -931,41 +966,67 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 if isinstance(vals, list):
                     sink.extend(v for v in vals if isinstance(v, dict))
         else:
-            trimmed = smart_trim(item["text"], max_chars=max_chars)
-            est_chars = (
-                len(json.dumps(trimmed, ensure_ascii=False))
-                + len(item.get("subject", ""))
-                + len(item.get("source", ""))
-                + len(str(item.get("posted_at", "")))
-                + 220
-            )
-            if max_ai_items <= 0 or len(ai_items) >= max_ai_items or (ai_items and ai_chars_budget + est_chars > max_ai_input_chars):
-                batch_truncated = True
-                continue
-            ref_id = len(ai_items) + 1
-            ai_items.append(
-                {
-                    "ref_id": ref_id,
-                    "source": item["source"],
-                    "subject": item["subject"],
-                    "posted_at": item["posted_at"],
-                    "is_ocr_only": item["is_ocr_only"],
-                    "ocr_conf": item["ocr_conf"],
-                    "text": trimmed,
-                }
-            )
-            ai_chars_budget += est_chars
-            ref_map[str(ref_id)] = {
-                "item_hash": item_hash,
-                "source": item["source"],
-                "subject": item["subject"],
-                "posted_at": item.get("posted_at", ""),
-                "external_id": item.get("external_id", ""),
-                "url": item.get("url", ""),
-                "submitted": bool(item.get("submitted", False)),
-                "is_ocr_only": item["is_ocr_only"],
-                "ocr_conf": item["ocr_conf"],
-            }
+            fail_rec = failures.get(item_hash) if isinstance(failures, dict) else None
+            fail_count = 0
+            if isinstance(fail_rec, dict):
+                fail_count = max(0, _cfg_int(fail_rec.get("count", 0), 0))
+                next_retry_str = fail_rec.get("next_retry_at")
+                if next_retry_str:
+                    try:
+                        next_retry_dt = dt.datetime.fromisoformat(str(next_retry_str))
+                        if next_retry_dt.tzinfo is None:
+                            next_retry_dt = next_retry_dt.replace(tzinfo=JST)
+                        if now < next_retry_dt:
+                            continue
+                    except Exception:
+                        pass
+            pending_unstructured.append((1 if fail_count > 0 else 0, fail_count, orig_idx, item_hash, item))
+
+    pending_unstructured.sort(key=lambda t: (t[0], t[1], t[2]))
+
+    for _, _, _, item_hash, item in pending_unstructured:
+        trimmed = smart_trim(item["text"], max_chars=max_chars)
+        est_chars = (
+            len(json.dumps(trimmed, ensure_ascii=False))
+            + len(item.get("subject", ""))
+            + len(item.get("source", ""))
+            + len(str(item.get("posted_at", "")))
+            + 220
+        )
+        candidate_ref_id = len(ai_items) + 1
+        candidate_obj = {
+            "ref_id": candidate_ref_id,
+            "source": item["source"],
+            "subject": item["subject"],
+            "posted_at": item["posted_at"],
+            "is_ocr_only": item["is_ocr_only"],
+            "ocr_conf": item["ocr_conf"],
+            "text": trimmed,
+        }
+        est_bytes = len(json.dumps(candidate_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+        if (
+            max_ai_items <= 0
+            or len(ai_items) >= max_ai_items
+            or (ai_items and ai_chars_budget + est_chars > max_ai_input_chars)
+            or (ai_items and ai_bytes_budget + est_bytes > max_ai_input_bytes)
+        ):
+            batch_truncated = True
+            continue
+        ref_id = candidate_ref_id
+        ai_items.append(candidate_obj)
+        ai_chars_budget += est_chars
+        ai_bytes_budget += est_bytes
+        ref_map[str(ref_id)] = {
+            "item_hash": item_hash,
+            "source": item["source"],
+            "subject": item["subject"],
+            "posted_at": item.get("posted_at", ""),
+            "external_id": item.get("external_id", ""),
+            "url": item.get("url", ""),
+            "submitted": bool(item.get("submitted", False)),
+            "is_ocr_only": item["is_ocr_only"],
+            "ocr_conf": item["ocr_conf"],
+        }
 
     atomic_write_json(cache_path, cache)
 
@@ -1011,8 +1072,10 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         hint = extract_timetable_hint(timetable_path, [x["text"] for x in ai_items], now.date())
         if hint:
             ai_payload["timetable_hint"] = hint
-        atomic_write_json(Path(args.out_input), ai_payload)
-        ai_input_chars = len(json.dumps(ai_payload, ensure_ascii=False))
+            if len(json.dumps(ai_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > max_ai_input_bytes:
+                ai_payload.pop("timetable_hint", None)
+        atomic_write_json(Path(args.out_input), ai_payload, compact=True)
+        ai_input_chars = len(json.dumps(ai_payload, ensure_ascii=False, separators=(",", ":")))
     else:
         bypass_notices = list(cached_notices)
         if batch_truncated:
@@ -1079,6 +1142,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
     loaded_cache = load_json_safe(cache_path, {})
     cache = prune_cache(loaded_cache if isinstance(loaded_cache, dict) else {}, now, ttl_days, max_items)
     entries = cache["entries"]
+    failures = cache.setdefault("failures", {})
 
     new_assignments: list[dict[str, Any]] = []
     new_events: list[dict[str, Any]] = []
@@ -1086,6 +1150,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
     ai_partial_failure = bool(meta.get("batch_truncated", False))
     ai_output_chars = 0
+    ref_map = meta.get("ref_map") or {}
+    processed_refs: set[str] = set()
 
     if args.ai_failed:
         ai_partial_failure = True
@@ -1102,9 +1168,6 @@ def cmd_merge(args: argparse.Namespace) -> int:
             parsed = {"results": []}
 
         if parse_ok:
-            ref_map = meta.get("ref_map") or {}
-            processed_refs: set[str] = set()
-
             for res in parsed.get("results", []):
                 if not isinstance(res, dict):
                     continue
@@ -1228,12 +1291,32 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     "events": item_events,
                     "notices": item_notices,
                 }
+                failures.pop(ref_meta["item_hash"], None)
                 new_assignments.extend(item_assignments)
                 new_events.extend(item_events)
                 new_notices.extend(item_notices)
 
             if len(processed_refs) < len(ref_map):
                 ai_partial_failure = True
+
+    for ref_key, ref_meta in ref_map.items():
+        if ref_key in processed_refs or not isinstance(ref_meta, dict):
+            continue
+        item_hash = str(ref_meta.get("item_hash") or "")
+        if not item_hash:
+            continue
+        prev_fail = failures.get(item_hash) if isinstance(failures.get(item_hash), dict) else {}
+        new_count = max(0, _cfg_int(prev_fail.get("count", 0), 0)) + 1
+        next_retry_at = (
+            (now + dt.timedelta(hours=FAILURE_COOLDOWN_HOURS)).isoformat()
+            if new_count >= FAILURE_COOLDOWN_THRESHOLD
+            else None
+        )
+        failures[item_hash] = {
+            "count": new_count,
+            "lastFailedAt": now.isoformat(),
+            "next_retry_at": next_retry_at,
+        }
 
     cache = prune_cache(cache, now, ttl_days, max_items)
     atomic_write_json(cache_path, cache)
