@@ -36,8 +36,13 @@ SYNC_ID_RE = re.compile(r"^\[school-sync-id:\s*([^\]]+)\]\s*$", re.MULTILINE)
 SYNC_HASH_RE = re.compile(r"^\[school-sync-hash:\s*([^\]]+)\]\s*$", re.MULTILINE)
 TIME_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 DATE_YYYYMMDD_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
-TITLE_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
-KNOWN_TAG_RE = re.compile(r"\[(?:提出済|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)\]\s*", re.IGNORECASE)
+TITLE_PREFIX_RE = re.compile(r"^(?:\[[^\]]+\]|【[^】]+】)\s*")
+KNOWN_TAG_RE = re.compile(
+    r"(?:\[(?:学校情報|行事|テスト|持ち物|時間割変更|補習|提出済|告知・\d+日前|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)\]|"
+    r"【(?:学校情報|行事|テスト|持ち物|時間割変更|補習|提出済|告知・\d+日前|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)】)\s*",
+    re.IGNORECASE,
+)
+NOTICE_TAG_RE = re.compile(r"(?:\[告知(?:[・\-\s][^\]]+)?\]|【告知(?:[・\-\s][^】]+)?】)")
 FUZZY_NOISE_RE = re.compile(r"[\s\-_/・、。,.!！?？:：;；()（）「」『』【】\[\]の]+")
 HEX_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
 AUTH_ERROR_RE = re.compile(
@@ -219,14 +224,36 @@ def _as_list(value: Any) -> List[Any]:
     return value if isinstance(value, list) else []
 
 
-def _split_subject_and_body_for_fuzzy(title: Optional[str]) -> Tuple[str, str, str]:
-    text = _norm_text(title).lower()
+def _strip_title_prefix_tags(title: Optional[str]) -> str:
+    text = _norm_text(title)
     while True:
         stripped = TITLE_PREFIX_RE.sub("", text, count=1)
         if stripped == text:
             break
         text = stripped.strip()
-    text = KNOWN_TAG_RE.sub("", text).strip()
+    return KNOWN_TAG_RE.sub("", text).strip()
+
+
+def _source_family(source: Optional[str]) -> str:
+    s = _norm_text(source).lower()
+    if "classi" in s:
+        return "classi"
+    if "loilo" in s or "ロイロ" in s:
+        return "loilo"
+    return s or "school"
+
+
+def _extract_start_hhmm_jst(start_val: Optional[str], all_day: bool) -> Optional[Tuple[int, int]]:
+    if all_day or not start_val:
+        return None
+    parsed = _parse_datetime_jst(start_val)
+    if parsed is None:
+        return None
+    return parsed.hour, parsed.minute
+
+
+def _split_subject_and_body_for_fuzzy(title: Optional[str]) -> Tuple[str, str, str]:
+    text = _strip_title_prefix_tags(title).lower()
     parts = [p.strip() for p in re.split(r"[:：]", text) if p.strip()]
     if len(parts) >= 2:
         dedup_parts: List[str] = []
@@ -573,13 +600,17 @@ def _find_external_id_existing_match(
     ext_id = desired_ev.get("external_id") or ""
     if not ext_id:
         return None
+    desired_kind = desired_ev.get("kind")
+    desired_date = desired_ev.get("target_date") or ""
     fallback_sid: Optional[str] = None
     for sid, ex in existing_map.items():
         if sid in claimed_sync_ids:
             continue
-        if ex.get("kind") != desired_ev.get("kind"):
+        if ex.get("kind") != desired_kind:
             continue
         if ex.get("external_id") != ext_id:
+            continue
+        if desired_kind == "event" and desired_date and ex.get("date") != desired_date:
             continue
         if ex.get("source") == desired_ev.get("source"):
             return sid
@@ -650,24 +681,43 @@ def _find_fuzzy_existing_match(
     threshold: float,
 ) -> Optional[str]:
     """Match an ID-less desired item against existing managed events on the same date (+/-1d for assignments)."""
-    cand_norm, cand_subj, cand_body = _split_subject_and_body_for_fuzzy(desired_ev.get("summary"))
+    cand_summary = desired_ev.get("summary") or ""
+    cand_norm, cand_subj, cand_body = _split_subject_and_body_for_fuzzy(cand_summary)
     cand_date = _parse_date(desired_ev.get("target_date"))
     if not cand_norm or not cand_date:
         return None
 
-    max_day_delta = 1 if desired_ev.get("kind") in ("assignment", "assignment-notice") else 0
+    desired_kind = desired_ev.get("kind")
+    desired_source = desired_ev.get("source") or ""
+    desired_family = _source_family(desired_source)
+    cand_is_notice_tag = bool(NOTICE_TAG_RE.search(_norm_text(cand_summary)))
+    cand_all_day = bool(desired_ev.get("all_day"))
+    cand_time = _extract_start_hhmm_jst(desired_ev.get("start"), cand_all_day)
+
+    max_day_delta = 1 if desired_kind in ("assignment", "assignment-notice") else 0
     best_sid: Optional[str] = None
-    best_score = 0.0
+    best_rank: Tuple[float, int, int, int] = (0.0, -1, -1, -1)
 
     for sid, ex in existing_map.items():
         if sid in claimed_sync_ids:
             continue
-        if ex.get("source") != desired_ev.get("source") or ex.get("kind") != desired_ev.get("kind"):
+        if ex.get("kind") != desired_kind:
+            continue
+        ex_source = ex.get("source") or ""
+        ex_family = _source_family(ex_source)
+        if desired_kind != "event" and ex_family != desired_family:
+            continue
+        ex_summary = ex.get("summary") or ""
+        if bool(NOTICE_TAG_RE.search(_norm_text(ex_summary))) != cand_is_notice_tag:
             continue
         ex_date = _parse_date(ex.get("date"))
         if not ex_date or abs((ex_date - cand_date).days) > max_day_delta:
             continue
-        ex_norm, ex_subj, ex_body = ex.get("fuzzy_parts") or _split_subject_and_body_for_fuzzy(ex.get("summary"))
+        ex_all_day = bool(ex.get("all_day"))
+        ex_time = _extract_start_hhmm_jst(ex.get("start"), ex_all_day)
+        if desired_kind == "event" and cand_time is not None and ex_time is not None and cand_time != ex_time:
+            continue
+        ex_norm, ex_subj, ex_body = ex.get("fuzzy_parts") or _split_subject_and_body_for_fuzzy(ex_summary)
         if not ex_norm:
             continue
 
@@ -679,9 +729,14 @@ def _find_fuzzy_existing_match(
         if (bool(cand_subj) != bool(ex_subj)) or (cand_subj and ex_subj and cand_subj == ex_subj):
             score = max(score, _fuzzy_pair_score(cand_body, ex_body))
 
-        if score >= threshold and score > best_score:
-            best_score = score
-            best_sid = sid
+        if score >= threshold:
+            time_match = 1 if (cand_all_day == ex_all_day and cand_time == ex_time) else 0
+            exact_source = 1 if ex_source == desired_source else 0
+            same_family = 1 if ex_family == desired_family else 0
+            rank = (round(score, 6), time_match, exact_source, same_family)
+            if rank > best_rank:
+                best_rank = rank
+                best_sid = sid
 
     return best_sid
 
@@ -1003,8 +1058,9 @@ def build_desired_events(
             end_str = (end_date_obj + dt.timedelta(days=1)).isoformat()
 
         summary = f"[{category}] {title}"
+        source_family = _source_family(source)
         body_lines = [
-            f"取得元: {'Classi' if source == 'classi' else 'ロイロノート' if source == 'loilo' else source}",
+            f"取得元: {'Classi' if source_family == 'classi' else 'ロイロノート' if source_family == 'loilo' else source}",
             f"種別: {category}",
         ]
         if details:
@@ -1031,8 +1087,8 @@ def build_desired_events(
             ev_obj=ev_obj,
             fallback_sync_id=f"{source}:event:{_stable_hash(source, _normalize_for_fuzzy(title), date_obj.isoformat())}",
             signature=(
-                "event", source, ext_slug or url_id, date_obj.isoformat(),
-                _normalize_for_fuzzy(title), category,
+                "event", date_obj.isoformat(),
+                _normalize_for_fuzzy(title),
                 f"{start_hm[0]:02d}:{start_hm[1]:02d}" if start_hm else "",
             ),
             existing_index=existing_index,
