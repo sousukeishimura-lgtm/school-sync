@@ -331,6 +331,7 @@ function parseZipEntriesInMemory(buf) {
       data = null;
     }
     entries.push({ name, data });
+    break;
   }
   return entries;
 }
@@ -1162,10 +1163,6 @@ function isClassiAppUrl(url) {
 function isLoiLoLoginUrl(url) {
   return isLoiloHost(url) && /\/login/i.test(url || '');
 }
-function isSsoUrl(url) {
-  const h = urlHost(url);
-  return h === 'accounts.google.com' || h === 'login.microsoftonline.com';
-}
 
 function isLoiLoAppUrl(url) {
   return /^https:\/\/loilonote\.app\//i.test(url || '') && !isLoiLoLoginUrl(url);
@@ -1894,7 +1891,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
               subTab.click();
               await wait(450);
             }
-            const boxEl = Array.from(document.querySelectorAll('*')).find(
+            const boxEl = Array.from(document.querySelectorAll('div, span, p, a, button, li')).find(
               (el) =>
                 el.children.length === 0 &&
                 el.offsetParent !== null &&
@@ -2635,7 +2632,6 @@ async function main() {
   const context = await browser.newContext(contextOptions);
   const page = await context.newPage();
   page.setDefaultTimeout(30000);
-  let activePage = page;
 
   try {
     if (LOGIN_LOILO_ONLY) {
@@ -2658,7 +2654,6 @@ async function main() {
     await page.close().catch(() => {});
     const loiloPage = await context.newPage();
     loiloPage.setDefaultTimeout(30000);
-    activePage = loiloPage;
 
     let loilo;
     try {
