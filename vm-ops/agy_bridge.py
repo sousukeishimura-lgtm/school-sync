@@ -92,6 +92,7 @@ def classify_error(stderr, stdout):
         "authentication required",
         "authentication failed",
         "invalid_grant",
+        "401 unauthorized",
     )):
         return "auth: agy is not signed in on this PC. Run `agy` once interactively to sign in."
     if any(k in blob for k in ("quota", "rate limit", "resource_exhausted", "429")):
@@ -165,15 +166,20 @@ def snapshot_transcripts(brain_dir=None):
     return snap
 
 
-def transcript_fallback(start_ts, before_snapshot=None, brain_dir=None):
+def transcript_fallback(start_ts, before_snapshot=None, brain_dir=None, conversation=None):
     """Find newest transcript created/modified since before_snapshot; return (text, conv_id)."""
     brain = Path(brain_dir) if brain_dir is not None else (
         Path.home() / ".gemini" / "antigravity-cli" / "brain"
     )
     if not brain.exists():
         return None, None
+    if conversation:
+        target = brain / str(conversation) / ".system_generated" / "logs" / "transcript.jsonl"
+        paths = [target] if target.exists() else []
+    else:
+        paths = list(brain.glob("*/.system_generated/logs/transcript.jsonl"))
     candidates = []
-    for path in brain.glob("*/.system_generated/logs/transcript.jsonl"):
+    for path in paths:
         try:
             st = path.stat()
         except OSError:
@@ -189,16 +195,16 @@ def transcript_fallback(start_ts, before_snapshot=None, brain_dir=None):
             if st.st_mtime < start_ts:
                 continue
             prev_size = 0
-        candidates.append((st.st_mtime_ns, path, prev_size))
+        candidates.append((st.st_mtime_ns, path, prev_size, st.st_size))
     if not candidates:
         return None, None
     candidates.sort(key=lambda x: x[0], reverse=True)
-    _, path, prev_size = candidates[0]
+    _, path, prev_size, cur_size = candidates[0]
     conv_id = path.parts[-4] if len(path.parts) >= 4 else None
     last_text = None
     try:
         with path.open("rb") as fh:
-            if prev_size > 0:
+            if prev_size > 0 and cur_size >= prev_size:
                 fh.seek(prev_size)
             raw_bytes = fh.read()
         lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
@@ -237,9 +243,7 @@ def ensure_keyring_env(timeout_s=180, script_path=None):
         return True, None
     try:
         out = subprocess.run(
-            ["bash", "-c",
-             f'source "{script}" >/dev/null && '
-             'printf %s "$DBUS_SESSION_BUS_ADDRESS"'],
+            ["bash", "-c", 'source "$1" >/dev/null && printf %s "$DBUS_SESSION_BUS_ADDRESS"', "--", str(script)],
             capture_output=True, text=True, timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
@@ -325,7 +329,7 @@ def run_agy(agy, prompt, cwd, mode, model, conversation, timeout_s):
                 "source": "json", "error": err, "stderr_tail": tail(stderr),
             }
         # No JSON: maybe an old build with the empty-stdout bug.
-        text, conv_id = transcript_fallback(start, before_snapshot=before_snap)
+        text, conv_id = transcript_fallback(start, before_snapshot=before_snap, conversation=conversation)
         if text:
             return {
                 "ok": True, "status": "SUCCESS", "response": text,

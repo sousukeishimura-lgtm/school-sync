@@ -298,6 +298,85 @@ class TestVmOps(unittest.TestCase):
             self.assertEqual(p2.returncode, 0, msg=p2.stderr)
             self.assertIn("error_log_files: 1", p2.stdout)
 
+    def test_part3_transcript_fallback_scoped_to_conversation_and_safe_seek(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td)
+            before_snap = agy_bridge.snapshot_transcripts(brain_dir=brain)
+            start_ts = time.time()
+
+            # Write conv-a first, then conv-b with a strictly newer mtime
+            dir_a = brain / "conv-a" / ".system_generated" / "logs"
+            dir_b = brain / "conv-b" / ".system_generated" / "logs"
+            dir_a.mkdir(parents=True)
+            dir_b.mkdir(parents=True)
+            path_a = dir_a / "transcript.jsonl"
+            path_b = dir_b / "transcript.jsonl"
+            path_a.write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "response": "RESP-A"}) + "\n",
+                encoding="utf-8",
+            )
+            path_b.write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "response": "RESP-B"}) + "\n",
+                encoding="utf-8",
+            )
+            st_a = path_a.stat()
+            os.utime(path_b, ns=(st_a.st_atime_ns, st_a.st_mtime_ns + 1_000_000_000))
+
+            # Scoped to conv-a: must return conv-a even though conv-b is newer
+            txt_a, cid_a = agy_bridge.transcript_fallback(
+                start_ts, before_snapshot=before_snap, brain_dir=brain, conversation="conv-a"
+            )
+            self.assertEqual(txt_a, "RESP-A")
+            self.assertEqual(cid_a, "conv-a")
+
+            # Scoped to non-existent conversation: must not leak conv-a or conv-b
+            txt_none, cid_none = agy_bridge.transcript_fallback(
+                start_ts, before_snapshot=before_snap, brain_dir=brain, conversation="conv-other"
+            )
+            self.assertIsNone(txt_none)
+            self.assertIsNone(cid_none)
+
+            # Truncated transcript (shorter than prev_size, newer mtime): must not seek past EOF
+            long_line = json.dumps({"type": "PLANNER_RESPONSE", "response": "LONG " + ("x" * 200)}) + "\n"
+            path_a.write_text(long_line, encoding="utf-8")
+            snap_before_trunc = agy_bridge.snapshot_transcripts(brain_dir=brain)
+            prev_mtime_ns = path_a.stat().st_mtime_ns
+            short_line = json.dumps({"type": "PLANNER_RESPONSE", "response": "SHORT"}) + "\n"
+            path_a.write_text(short_line, encoding="utf-8")
+            os.utime(path_a, ns=(prev_mtime_ns, prev_mtime_ns + 1_000_000_000))
+
+            txt_trunc, cid_trunc = agy_bridge.transcript_fallback(
+                start_ts, before_snapshot=snap_before_trunc, brain_dir=brain, conversation="conv-a"
+            )
+            self.assertEqual(txt_trunc, "SHORT")
+            self.assertEqual(cid_trunc, "conv-a")
+
+    def test_part3_classify_error_401_and_safe_keyring_script_path(self) -> None:
+        self.assertTrue(
+            (agy_bridge.classify_error("HTTP 401 Unauthorized from API", "") or "").startswith("auth:")
+        )
+
+        # Script path with spaces/metacharacters must be passed via positional "$1" without shell injection
+        with tempfile.TemporaryDirectory() as td:
+            tricky_dir = Path(td) / "dir with space"
+            tricky_dir.mkdir(parents=True)
+            kr_script = tricky_dir / 'ensure$keyring.sh'
+            kr_script.write_text(
+                '#!/usr/bin/env bash\nexport DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/safe-arg-bus"\n',
+                encoding="utf-8",
+            )
+            prev_bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+            try:
+                ok, err = agy_bridge.ensure_keyring_env(timeout_s=10, script_path=kr_script)
+                self.assertTrue(ok, msg=err)
+                self.assertIsNone(err)
+                self.assertEqual(os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "unix:path=/tmp/safe-arg-bus")
+            finally:
+                if prev_bus is None:
+                    os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+                else:
+                    os.environ["DBUS_SESSION_BUS_ADDRESS"] = prev_bus
+
 
 if __name__ == "__main__":
     unittest.main()
