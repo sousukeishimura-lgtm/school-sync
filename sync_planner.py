@@ -34,7 +34,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 PROJECT_ROOT = Path(__file__).resolve().parent
 SYNC_ID_RE = re.compile(r"^\[school-sync-id:\s*([^\]]+)\]\s*$", re.MULTILINE)
 SYNC_HASH_RE = re.compile(r"^\[school-sync-hash:\s*([^\]]+)\]\s*$", re.MULTILINE)
-TIME_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 DATE_YYYYMMDD_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 TITLE_PREFIX_RE = re.compile(r"^(?:\[[^\]]+\]|【[^】]+】)\s*")
 KNOWN_TAG_RE = re.compile(
@@ -539,6 +538,7 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
         end_val = end_obj.get("date") if is_all_day else end_obj.get("dateTime")
         event_date = start_val[:10] if isinstance(start_val, str) and len(start_val) >= 10 else None
         parts = sync_id.split(":", 2)
+        fuzzy_parts = _split_subject_and_body_for_fuzzy(ev.get("summary"))
         entry = {
             "event_id": ev.get("id"),
             "sync_id": sync_id,
@@ -549,12 +549,16 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
             "start": start_val,
             "end": end_val,
             "date": event_date,
+            "parsed_date": _parse_date(event_date),
             "summary": ev.get("summary") or "",
+            "is_notice_tag": bool(NOTICE_TAG_RE.search(_norm_text(ev.get("summary")))),
             "color_id": str(ev.get("colorId") or ""),
             "has_color_id": "colorId" in ev,
             "external_id": _extract_external_id_from_existing(ev, sync_id),
             "fuzzy_title": _normalize_for_fuzzy(ev.get("summary")),
-            "fuzzy_parts": _split_subject_and_body_for_fuzzy(ev.get("summary")),
+            "fuzzy_parts": fuzzy_parts,
+            "numbers": re.findall(r"\d+", fuzzy_parts[0]),
+            "start_hhmm": _extract_start_hhmm_jst(start_val, is_all_day),
             "_extra_entries": [],
         }
         if sync_id in indexed:
@@ -693,6 +697,7 @@ def _find_fuzzy_existing_match(
     cand_is_notice_tag = bool(NOTICE_TAG_RE.search(_norm_text(cand_summary)))
     cand_all_day = bool(desired_ev.get("all_day"))
     cand_time = _extract_start_hhmm_jst(desired_ev.get("start"), cand_all_day)
+    cand_numbers = re.findall(r"\d+", cand_norm)
 
     max_day_delta = 1 if desired_kind in ("assignment", "assignment-notice") else 0
     best_sid: Optional[str] = None
@@ -708,13 +713,22 @@ def _find_fuzzy_existing_match(
         if desired_kind != "event" and ex_family != desired_family:
             continue
         ex_summary = ex.get("summary") or ""
-        if bool(NOTICE_TAG_RE.search(_norm_text(ex_summary))) != cand_is_notice_tag:
+        ex_is_notice_tag = (
+            ex["is_notice_tag"]
+            if "is_notice_tag" in ex
+            else bool(NOTICE_TAG_RE.search(_norm_text(ex_summary)))
+        )
+        if ex_is_notice_tag != cand_is_notice_tag:
             continue
-        ex_date = _parse_date(ex.get("date"))
+        ex_date = ex["parsed_date"] if "parsed_date" in ex else _parse_date(ex.get("date"))
         if not ex_date or abs((ex_date - cand_date).days) > max_day_delta:
             continue
         ex_all_day = bool(ex.get("all_day"))
-        ex_time = _extract_start_hhmm_jst(ex.get("start"), ex_all_day)
+        ex_time = (
+            ex["start_hhmm"]
+            if "start_hhmm" in ex
+            else _extract_start_hhmm_jst(ex.get("start"), ex_all_day)
+        )
         if desired_kind == "event" and cand_time is not None and ex_time is not None and cand_time != ex_time:
             continue
         ex_norm, ex_subj, ex_body = ex.get("fuzzy_parts") or _split_subject_and_body_for_fuzzy(ex_summary)
@@ -723,7 +737,8 @@ def _find_fuzzy_existing_match(
 
         # Titles differing only in numbers (Print60 vs Print61) are
         # different items, not fuzzy duplicates.
-        if re.findall(r"\d+", cand_norm) != re.findall(r"\d+", ex_norm):
+        ex_numbers = ex["numbers"] if "numbers" in ex else re.findall(r"\d+", ex_norm)
+        if cand_numbers != ex_numbers:
             continue
         score = _fuzzy_pair_score(cand_norm, ex_norm)
         if (bool(cand_subj) != bool(ex_subj)) or (cand_subj and ex_subj and cand_subj == ex_subj):
@@ -968,10 +983,20 @@ def build_desired_events(
                     # If a deadline moved earlier so the new notice date is in the past,
                     # suppress past-date replace and update the existing notice in place.
                     if cur_ex and notice_date_obj < collected_dt.date() and cur_ex.get("all_day"):
-                        notice_ev = dict(notice_ev)
-                        notice_ev["start"] = cur_ex["start"]
-                        notice_ev["end"] = cur_ex["end"]
-                        notice_ev["target_date"] = cur_ex.get("date") or cur_ex["start"]
+                        notice_ev = _make_desired_event(
+                            sync_id=notice_ev["sync_id"],
+                            summary=notice_ev["summary"],
+                            body_lines=notice_ev["_body_lines"],
+                            all_day=True,
+                            start=cur_ex["start"],
+                            end=cur_ex["end"],
+                            color_id=notice_ev["color_id"],
+                            has_stable_id=notice_ev["has_stable_id"],
+                            source=notice_ev["source"],
+                            kind=notice_ev["kind"],
+                            target_date=cur_ex.get("date") or cur_ex["start"],
+                            external_id=notice_ev.get("external_id", ""),
+                        )
                 _claim_desired_event(
                     ev_obj=notice_ev,
                     fallback_sync_id=(
@@ -1456,19 +1481,22 @@ def _is_delete_command(action_type: str, argv: List[str]) -> bool:
     return any(tok in ("delete", "calendar.events.delete") for tok in argv)
 
 
-def _is_auth_error_blob(stdout: str, stderr: str) -> bool:
-    blob = f"{stdout}\n{stderr}"
-    if AUTH_ERROR_RE.search(blob):
-        return True
+def _is_auth_error_blob(stdout: str, stderr: str, returncode: int = 1) -> bool:
     s = (stdout or "").strip()
     if s.startswith("{") and s.endswith("}"):
         try:
             obj = json.loads(s)
-            if isinstance(obj, dict) and obj.get("status") == "not_connected":
-                return True
+            if isinstance(obj, dict):
+                if obj.get("status") == "not_connected":
+                    return True
+                err_val = obj.get("error")
+                if err_val and AUTH_ERROR_RE.search(str(err_val)):
+                    return True
         except Exception:
             pass
-    return False
+    if returncode == 0:
+        return bool(AUTH_ERROR_RE.search(stderr or ""))
+    return bool(AUTH_ERROR_RE.search(f"{stdout}\n{stderr}"))
 
 
 def execute_sync_plan(
@@ -1525,7 +1553,7 @@ def execute_sync_plan(
                 last_rc = rc
                 last_err = (stderr or stdout).strip()[:300]
 
-                if _is_auth_error_blob(stdout, stderr):
+                if _is_auth_error_blob(stdout, stderr, rc):
                     if stderr.strip():
                         print(stderr.strip(), file=sys.stderr)
                     elif stdout.strip():
