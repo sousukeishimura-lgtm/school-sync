@@ -1215,6 +1215,301 @@ class TestSyncPlanner(unittest.TestCase):
         self.assertEqual(plan2["counts"]["update"], 0)
         self.assertEqual(plan2["counts"]["replace"], 0)
 
+    def test_overdue_carryover_creation_eligibility_and_format(self) -> None:
+        collected = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    # Overdue & unsubmitted -> should create 1 all-day [遅れ] on 2026-12-15
+                    "source": "loilo",
+                    "external_id": "box-overdue-1",
+                    "subject": "英コミⅠ",
+                    "title": "週末課題TOPIC 1",
+                    "due_date": "2026-12-14",
+                    "due_time": "23:59",
+                    "submitted": False,
+                },
+                {
+                    # Overdue & unsubmitted without subject (Classi) -> no subject colon
+                    "source": "classi",
+                    "external_id": "hw-overdue-nosubj",
+                    "subject": "",
+                    "title": "アンケート回答",
+                    "due_date": "2026-12-10",
+                    "due_time": None,
+                    "submitted": False,
+                },
+                {
+                    # Due today -> must NOT create overdue
+                    "source": "loilo",
+                    "external_id": "box-today",
+                    "subject": "数学Ⅰ",
+                    "title": "当日締切課題",
+                    "due_date": "2026-12-15",
+                    "submitted": False,
+                },
+                {
+                    # Future due date -> must NOT create overdue
+                    "source": "loilo",
+                    "external_id": "box-future",
+                    "subject": "数学Ⅰ",
+                    "title": "未来締切課題",
+                    "due_date": "2026-12-20",
+                    "submitted": False,
+                },
+                {
+                    # Overdue but already submitted (no existing overdue) -> must NOT create overdue
+                    "source": "loilo",
+                    "external_id": "box-overdue-sub",
+                    "subject": "国語",
+                    "title": "提出済み過去課題",
+                    "due_date": "2026-12-13",
+                    "submitted": True,
+                },
+                {
+                    # Older than 14-day sync window -> excluded
+                    "source": "loilo",
+                    "external_id": "box-too-old",
+                    "subject": "英語",
+                    "title": "古すぎる課題",
+                    "due_date": "2026-11-25",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        desired = sync_planner.build_desired_events(collected, SAMPLE_CONFIG)
+        overdue_evs = [ev for ev in desired if ev["kind"] == "assignment-overdue"]
+        by_id = {ev["sync_id"]: ev for ev in overdue_evs}
+        self.assertEqual(
+            set(by_id.keys()),
+            {"loilo:assignment-overdue:box-overdue-1", "classi:assignment-overdue:hw-overdue-nosubj"},
+        )
+
+        ov1 = by_id["loilo:assignment-overdue:box-overdue-1"]
+        self.assertTrue(ov1["all_day"])
+        self.assertEqual(ov1["start"], "2026-12-15")
+        self.assertEqual(ov1["end"], "2026-12-16")
+        self.assertEqual(ov1["color_id"], "11")
+        self.assertEqual(ov1["summary"], "[遅れ][ロイロ課題] 英コミI: 週末課題TOPIC 1（2026-12-14締切）")
+
+        ov2 = by_id["classi:assignment-overdue:hw-overdue-nosubj"]
+        self.assertEqual(ov2["summary"], "[遅れ][Classi課題] アンケート回答（2026-12-10締切）")
+        self.assertEqual(ov2["color_id"], "11")
+
+        # Main assignment for overdue item still exists separately
+        self.assertTrue(any(ev["sync_id"] == "loilo:assignment:box-overdue-1" for ev in desired))
+
+    def test_overdue_carryover_idempotent_next_day_move_and_submitted_update(self) -> None:
+        base_assignment = {
+            "source": "loilo",
+            "external_id": "box-overdue-42",
+            "subject": "英コミⅠ",
+            "title": "週末課題TOPIC 1",
+            "due_date": "2026-12-14",
+            "due_time": "23:59",
+            "submitted": False,
+        }
+        collected_day1 = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [dict(base_assignment)],
+            "events": [],
+            "notices": [],
+        }
+        desired_day1 = sync_planner.build_desired_events(collected_day1, SAMPLE_CONFIG)
+        ov_day1 = [e for e in desired_day1 if e["kind"] == "assignment-overdue"][0]
+
+        # Day 1 initial run -> create
+        plan1 = sync_planner.compute_sync_plan(collected_day1, [], SAMPLE_CONFIG)
+        ov_acts1 = [a for a in plan1["actions"] if a["sync_id"] == "loilo:assignment-overdue:box-overdue-42"]
+        self.assertEqual(len(ov_acts1), 1)
+        self.assertEqual(ov_acts1[0]["action"], "create")
+
+        existing_day1 = [
+            {
+                "id": "evt-ov-day1",
+                "summary": ov_day1["summary"],
+                "description": ov_day1["description"],
+                "start": {"date": ov_day1["start"]},
+                "end": {"date": ov_day1["end"]},
+                "colorId": ov_day1["color_id"],
+            }
+        ]
+
+        # Day 1 re-run -> skip (idempotent)
+        plan1_rerun = sync_planner.compute_sync_plan(collected_day1, existing_day1, SAMPLE_CONFIG)
+        ov_acts_rerun = [a for a in plan1_rerun["actions"] if a["sync_id"] == "loilo:assignment-overdue:box-overdue-42"]
+        self.assertEqual(len(ov_acts_rerun), 1)
+        self.assertEqual(ov_acts_rerun[0]["action"], "skip")
+
+        # Day 2 still unsubmitted -> replace (moves from 12-15 to 12-16, deletes old, no duplication)
+        collected_day2 = {
+            "collected_at": "2026-12-16T07:00:00+09:00",
+            "run_date": "2026-12-16",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [dict(base_assignment)],
+            "events": [],
+            "notices": [],
+        }
+        plan2 = sync_planner.compute_sync_plan(collected_day2, existing_day1, SAMPLE_CONFIG)
+        ov_acts2 = [a for a in plan2["actions"] if a["sync_id"] == "loilo:assignment-overdue:box-overdue-42"]
+        self.assertEqual(len(ov_acts2), 1)
+        self.assertEqual(ov_acts2[0]["action"], "replace")
+        self.assertEqual(ov_acts2[0]["old_event_id"], "evt-ov-day1")
+        self.assertEqual(len(ov_acts2[0]["commands"]), 2)
+        desired_day2 = sync_planner.build_desired_events(collected_day2, SAMPLE_CONFIG)
+        ov_day2 = [e for e in desired_day2 if e["kind"] == "assignment-overdue"][0]
+        self.assertEqual(ov_day2["start"], "2026-12-16")
+        self.assertEqual(ov_day2["end"], "2026-12-17")
+
+        existing_day2 = [
+            {
+                "id": "evt-ov-day2",
+                "summary": ov_day2["summary"],
+                "description": ov_day2["description"],
+                "start": {"date": ov_day2["start"]},
+                "end": {"date": ov_day2["end"]},
+                "colorId": ov_day2["color_id"],
+            }
+        ]
+
+        # Day 3 transitions to submitted=True -> in-place update with [提出済], no delete, no move
+        submitted_assignment = dict(base_assignment, submitted=True)
+        collected_day3_sub = {
+            "collected_at": "2026-12-17T07:00:00+09:00",
+            "run_date": "2026-12-17",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [submitted_assignment],
+            "events": [],
+            "notices": [],
+        }
+        plan3 = sync_planner.compute_sync_plan(collected_day3_sub, existing_day2, SAMPLE_CONFIG)
+        ov_acts3 = [a for a in plan3["actions"] if a["sync_id"] == "loilo:assignment-overdue:box-overdue-42"]
+        self.assertEqual(len(ov_acts3), 1)
+        self.assertEqual(ov_acts3[0]["action"], "update")
+        self.assertEqual(ov_acts3[0]["event_id"], "evt-ov-day2")
+        self.assertTrue(ov_acts3[0]["summary"].startswith("[提出済][遅れ][ロイロ課題]"))
+        self.assertEqual(plan3["counts"].get("delete", 0), 0)
+        self.assertEqual(plan3["counts"]["replace"], 0)
+
+        # Day 3 re-run after submitted update -> skip (idempotent, stays on 12-16)
+        desired_day3_sub = sync_planner.build_desired_events(
+            collected_day3_sub, SAMPLE_CONFIG, existing_map=sync_planner._index_existing_events(existing_day2)
+        )
+        ov_day3 = [e for e in desired_day3_sub if e["kind"] == "assignment-overdue"][0]
+        self.assertEqual(ov_day3["start"], "2026-12-16")
+        existing_day3 = [
+            {
+                "id": "evt-ov-day2",
+                "summary": ov_day3["summary"],
+                "description": ov_day3["description"],
+                "start": {"date": ov_day3["start"]},
+                "end": {"date": ov_day3["end"]},
+                "colorId": ov_day3["color_id"],
+            }
+        ]
+        plan3_rerun = sync_planner.compute_sync_plan(collected_day3_sub, existing_day3, SAMPLE_CONFIG)
+        ov_acts3_rerun = [a for a in plan3_rerun["actions"] if a["sync_id"] == "loilo:assignment-overdue:box-overdue-42"]
+        self.assertEqual(len(ov_acts3_rerun), 1)
+        self.assertEqual(ov_acts3_rerun[0]["action"], "skip")
+
+    def test_overdue_carryover_isolated_from_main_and_notice_in_fuzzy_and_ext_id(self) -> None:
+        # Existing main + notice on 2026-12-15 must NOT be hijacked by overdue,
+        # and existing overdue must NOT be hijacked by main or notice.
+        existing = [
+            {
+                "id": "evt-main-only",
+                "summary": "[ロイロ課題] 英コミⅠ: 週末課題TOPIC 1",
+                "description": "取得元: ロイロノート\n\n[school-sync-id: loilo:assignment:aaaaaaaaaaaa]\n[school-sync-hash: h1]",
+                "start": {"date": "2026-12-14"},
+                "end": {"date": "2026-12-15"},
+            },
+            {
+                "id": "evt-notice-only",
+                "summary": "[告知・3日前][ロイロ課題] 英コミⅠ: 週末課題TOPIC 1（2026-12-14締切）",
+                "description": "取得元: ロイロノート\n\n[school-sync-id: loilo:assignment-notice:bbbbbbbbbbbb]\n[school-sync-hash: h2]",
+                "start": {"date": "2026-12-14"},
+                "end": {"date": "2026-12-15"},
+            },
+            {
+                "id": "evt-overdue-other",
+                "summary": "[遅れ][ロイロ課題] 数学Ⅰ: 演習プリント（2026-12-14締切）",
+                "description": "取得元: ロイロノート\n\n[school-sync-id: loilo:assignment-overdue:cccccccccccc]\n[school-sync-hash: h3]",
+                "start": {"date": "2026-12-15"},
+                "end": {"date": "2026-12-16"},
+            },
+        ]
+        collected = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    # ID-less overdue assignment -> must NOT match evt-main-only or evt-notice-only
+                    "source": "loilo",
+                    "external_id": "",
+                    "subject": "英コミⅠ",
+                    "title": "週末課題TOPIC 1",
+                    "due_date": "2026-12-14",
+                    "submitted": False,
+                },
+                {
+                    # Main assignment due 2026-12-15 with same title as evt-overdue-other -> must NOT hijack overdue
+                    "source": "loilo",
+                    "external_id": "",
+                    "subject": "数学Ⅰ",
+                    "title": "演習プリント",
+                    "due_date": "2026-12-15",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
+        overdue_acts = [a for a in plan["actions"] if ":assignment-overdue:" in a["sync_id"]]
+        self.assertEqual(len(overdue_acts), 1)
+        self.assertEqual(overdue_acts[0]["action"], "create")
+        self.assertNotIn(overdue_acts[0].get("event_id"), ("evt-main-only", "evt-notice-only"))
+
+        math_main_acts = [
+            a for a in plan["actions"]
+            if ":assignment:" in a["sync_id"] and "演習プリント" in a["summary"]
+        ]
+        self.assertEqual(len(math_main_acts), 1)
+        self.assertEqual(math_main_acts[0]["action"], "create")
+        self.assertNotEqual(math_main_acts[0].get("event_id"), "evt-overdue-other")
+
+    def test_overdue_carryover_disabled_by_config(self) -> None:
+        cfg = dict(SAMPLE_CONFIG, assignment_overdue_carryover=False)
+        collected = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo",
+                    "external_id": "box-overdue-off",
+                    "subject": "英コミⅠ",
+                    "title": "週末課題TOPIC 1",
+                    "due_date": "2026-12-14",
+                    "submitted": False,
+                }
+            ],
+            "events": [],
+            "notices": [],
+        }
+        desired = sync_planner.build_desired_events(collected, cfg)
+        self.assertFalse(any(ev["kind"] == "assignment-overdue" for ev in desired))
+        # Repo config.json explicitly declares assignment_overdue_carryover: true
+        repo_cfg = json.loads((PROJECT_ROOT / "config.json").read_text(encoding="utf-8"))
+        self.assertIs(repo_cfg.get("assignment_overdue_carryover"), True)
+
 
 if __name__ == "__main__":
     unittest.main()
