@@ -16,3 +16,9 @@ token.json
 *.png
 *.jpg
 *.html
+*.pem
+*.crt
+*.tmp
+*.tmp-*
+*.corrupt
+*.bak

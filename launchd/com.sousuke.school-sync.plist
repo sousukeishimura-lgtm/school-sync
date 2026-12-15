@@ -38,7 +38,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/Users/sousuke/.local/bin:/Users/sousuke/.gemini/antigravity-cli/bin:/Users/sousuke/.nvm/versions/node/v24.16.0/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/Users/sousuke/.local/bin:/Users/sousuke/.gemini/antigravity-cli/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>HOME</key>
         <string>/Users/sousuke</string>
         <key>TZ</key>

@@ -89,8 +89,8 @@ TIMELINE_DATE_PREFIX_RE = re.compile(rf"^\s*({_TIMELINE_DATE_PATTERN})")
 TIMELINE_HEADER_RE = re.compile(rf"^\s*{_TIMELINE_DATE_PATTERN}\s*[（(][^）)]*->[^）)]*[）)]\s*")
 
 CLASSI_POST_BOUNDARY_RE = re.compile(
-    r"^(?:\d{4}[/年-]\d{1,2}[/月-]\d{1,2}日?(?:\([^)]*\))?(?:\s+\d{1,2}:\d{2})?|"
-    r"\d{1,2}月\d{1,2}日(?:\([^)]*\))?(?:\s+\d{1,2}:\d{2})?)\s*$"
+    r"^(?:\d{4}[/年-]\d{1,2}[/月-]\d{1,2}日?(?:\s*[（(][^）)]*[）)])?(?:\s+\d{1,2}:\d{2})?|"
+    r"\d{1,2}月\d{1,2}日(?:\s*[（(][^）)]*[）)])?(?:\s+\d{1,2}:\d{2})?)(?=\s|$)"
 )
 
 
@@ -481,7 +481,7 @@ def _resolve_month_day(month: int, day: int, base_date: dt.date) -> str | None:
         except ValueError:
             continue
         diff = (cand - base_date).days
-        if -60 <= diff <= 300 and abs(diff) < best_abs:
+        if -14 <= diff <= 330 and abs(diff) < best_abs:
             best_abs = abs(diff)
             best = cand
     return best.isoformat() if best else None
