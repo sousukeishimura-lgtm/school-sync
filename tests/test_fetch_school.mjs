@@ -13,7 +13,9 @@ const {
   SELECTORS,
   cleanClassiText,
   extractLoiLoMainArea,
+  loadSyncWindowPastDays,
   parseLoiLoActiveBoxes,
+  parseLoiLoRecentSubmissionBoxes,
   isRecentTimelineEntry,
   parseTimelineDateMs,
   sortOcrCandidatesNewestFirst,
@@ -1317,4 +1319,50 @@ test('pr17 B-H4: createLocalOcrRecognizer times out and recreates worker up to m
   assert.deepEqual(res2, { text: 'ok-2', confidence: 92 });
   await recognizer.close();
   assert.equal(terminated, 2);
+});
+
+test('parseLoiLoRecentSubmissionBoxes includes active and closed boxes within pastDays and excludes older ones', () => {
+  const now = new Date('2026-12-16T11:00:00+09:00');
+  const sub = [
+    '募集中',
+    'L24 Exercises',
+    '明日 13:00',
+    '2026年12月15日(火) 締切',
+    'L24基本例文確認',
+    '22:00',
+    '2026年12月9日(水) 締切',
+    'L22WORKBOOk',
+    '2026年11月20日(金) 締切',
+    '旧課題（14日超）',
+  ].join('\n');
+
+  const boxes = parseLoiLoRecentSubmissionBoxes(sub, { nowDate: now, pastDays: 14 });
+  assert.deepEqual(boxes, [
+    { title: 'L24 Exercises', deadline_text: '明日 13:00', is_closed: false },
+    { title: 'L24基本例文確認', deadline_text: '2026年12月15日 22:00', is_closed: true },
+    { title: 'L22WORKBOOk', deadline_text: '2026年12月9日(水) 締切', is_closed: true },
+  ]);
+
+  const noActiveSub = [
+    '募集中',
+    '募集中の提出箱はありません',
+    '2026年12月15日(火) 締切',
+    'L24基本例文確認',
+    '22:00',
+  ].join('\n');
+  assert.deepEqual(parseLoiLoRecentSubmissionBoxes(noActiveSub, { nowDate: now, pastDays: 14 }), [
+    { title: 'L24基本例文確認', deadline_text: '2026年12月15日 22:00', is_closed: true },
+  ]);
+});
+
+test('loadSyncWindowPastDays reads config.json sync_window_past_days with safe fallback', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'school-sync-cfg-'));
+  try {
+    const cfgPath = path.join(tmpDir, 'config.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({ sync_window_past_days: 21 }), 'utf8');
+    assert.equal(loadSyncWindowPastDays(cfgPath), 21);
+    assert.equal(loadSyncWindowPastDays(path.join(tmpDir, 'missing.json')), 14);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

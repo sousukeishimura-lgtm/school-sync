@@ -1510,6 +1510,233 @@ class TestSyncPlanner(unittest.TestCase):
         repo_cfg = json.loads((PROJECT_ROOT / "config.json").read_text(encoding="utf-8"))
         self.assertIs(repo_cfg.get("assignment_overdue_carryover"), True)
 
+    def test_timeline_reconciliation_and_unverified_timeline_excluded_from_overdue(self) -> None:
+        existing_events = [
+            {
+                "id": "evt-tl-overdue-old",
+                "summary": "[遅れ][ロイロ課題] 論理・表現Ⅰ: 提出物(プリント60・61、Exercises L23)（2026-12-13締切）",
+                "start": {"date": "2026-12-16"},
+                "end": {"date": "2026-12-17"},
+                "description": (
+                    "取得元: ロイロノート\n\n"
+                    "[school-sync-id: loilo:assignment-overdue:079ef0f51bd5]\n"
+                    "[school-sync-hash: deadbeef1234]"
+                ),
+            }
+        ]
+        collected = {
+            "collected_at": "2026-12-16T11:00:00+09:00",
+            "run_date": "2026-12-16",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo_submission",
+                    "external_id": "13067406-sub-67",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "60",
+                    "due_date": "2026-12-13",
+                    "due_time": "22:00",
+                    "submitted": True,
+                },
+                {
+                    "source": "loilo_submission",
+                    "external_id": "13067406-sub-68",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "61",
+                    "due_date": "2026-12-13",
+                    "due_time": "22:00",
+                    "submitted": True,
+                },
+                {
+                    "source": "loilo_timeline",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "提出物(プリント60・61、Exercises L23)",
+                    "due_date": "2026-12-13",
+                    "due_time": "22:00",
+                    "submitted": False,
+                },
+                {
+                    "source": "loilo_timeline",
+                    "subject": "英コミⅠ",
+                    "title": "週末課題(TOPIC 1)",
+                    "due_date": "2026-12-14",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan = sync_planner.compute_sync_plan(collected, existing_events, SAMPLE_CONFIG)
+        overdue_acts = [a for a in plan["actions"] if ":assignment-overdue:" in a["sync_id"]]
+        # Reconciled submitted timeline updates existing overdue event to [提出済]
+        self.assertEqual(len(overdue_acts), 1)
+        self.assertEqual(overdue_acts[0]["action"], "update")
+        self.assertEqual(overdue_acts[0]["event_id"], "evt-tl-overdue-old")
+        self.assertIn("[提出済][遅れ]", overdue_acts[0]["summary"])
+        # Unverified timeline (TOPIC 1) does NOT create a new [遅れ] event
+        self.assertFalse(any("TOPIC 1" in a["summary"] for a in overdue_acts))
+
+    def test_desired_fuzzy_dedup_prioritizes_stable_id_and_deletes_existing_hash_duplicate(self) -> None:
+        # Existing calendar has BOTH stable URL sync_id and hash sync_id for L24 Exercises,
+        # plus guarded non-duplicates (different number Print 61, different time 10:00, notice tag).
+        existing_events = [
+            {
+                "id": "evt-l24-stable",
+                "summary": "[ロイロ課題] 論理・表現Ⅰ: L24 Exercises",
+                "start": {"dateTime": "2026-12-17T12:30:00+09:00"},
+                "end": {"dateTime": "2026-12-17T13:00:00+09:00"},
+                "description": (
+                    "取得元: ロイロノート\n\n"
+                    "[school-sync-id: loilo:assignment:url-c827b22cbe0d]\n"
+                    "[school-sync-hash: oldhash11111]"
+                ),
+            },
+            {
+                "id": "evt-l24-hash-dup",
+                "summary": "[ロイロ課題] 論理・表現Ⅰ: L24 Exercises",
+                "start": {"dateTime": "2026-12-17T12:30:00+09:00"},
+                "end": {"dateTime": "2026-12-17T13:00:00+09:00"},
+                "description": (
+                    "取得元: ロイロノート\n\n"
+                    "[school-sync-id: loilo:assignment:58285ed9039d]\n"
+                    "[school-sync-hash: oldhash22222]"
+                ),
+            },
+            {
+                "id": "evt-l25-diff-number",
+                "summary": "[ロイロ課題] 論理・表現Ⅰ: L25 Exercises",
+                "start": {"dateTime": "2026-12-17T12:30:00+09:00"},
+                "end": {"dateTime": "2026-12-17T13:00:00+09:00"},
+                "description": (
+                    "取得元: ロイロノート\n\n"
+                    "[school-sync-id: loilo:assignment:abcdef123456]\n"
+                    "[school-sync-hash: oldhash33333]"
+                ),
+            },
+            {
+                "id": "evt-l24-diff-time",
+                "summary": "[ロイロ課題] 論理・表現Ⅰ: L24 Exercises",
+                "start": {"dateTime": "2026-12-17T09:30:00+09:00"},
+                "end": {"dateTime": "2026-12-17T10:00:00+09:00"},
+                "description": (
+                    "取得元: ロイロノート\n\n"
+                    "[school-sync-id: loilo:assignment:123456abcdef]\n"
+                    "[school-sync-hash: oldhash44444]"
+                ),
+            },
+            {
+                "id": "evt-l24-notice-guard",
+                "summary": "[告知・3日前][ロイロ課題] 論理・表現Ⅰ: L24 Exercises（2026-12-17締切）",
+                "start": {"date": "2026-12-17"},
+                "end": {"date": "2026-12-18"},
+                "description": (
+                    "取得元: ロイロノート\n\n"
+                    "[school-sync-id: loilo:assignment-notice:999999aaaaaa]\n"
+                    "[school-sync-hash: oldhash55555]"
+                ),
+            },
+        ]
+        # Pass ID-less timeline item BEFORE stable URL submission item to verify stable ID wins.
+        collected = {
+            "collected_at": "2026-12-16T11:00:00+09:00",
+            "run_date": "2026-12-16",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo_timeline",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "L24 Exercises",
+                    "due_date": "2026-12-17",
+                    "due_time": "13:00",
+                    "submitted": False,
+                },
+                {
+                    "source": "loilo_submission",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "L24 Exercises",
+                    "due_date": "2026-12-17",
+                    "due_time": "13:00",
+                    "url": "https://loilonote.app/_/13067406/submissions/70",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan = sync_planner.compute_sync_plan(collected, existing_events, SAMPLE_CONFIG)
+        main_acts = [a for a in plan["actions"] if ":assignment:" in a["sync_id"] and a["action"] != "delete"]
+        delete_acts = [a for a in plan["actions"] if a["action"] == "delete"]
+
+        # Desired-level dedup kept only 1 main assignment (bound to stable existing event)
+        self.assertEqual(len(main_acts), 1)
+        self.assertEqual(main_acts[0]["sync_id"], "loilo:assignment:url-c827b22cbe0d")
+        # Only the exact hash duplicate evt-l24-hash-dup is deleted; guarded events are untouched
+        self.assertEqual([a["event_id"] for a in delete_acts], ["evt-l24-hash-dup"])
+
+    def test_muted_sync_ids_suppresses_overdue_carryover_only(self) -> None:
+        cfg = dict(
+            SAMPLE_CONFIG,
+            muted_sync_ids=[
+                "loilo:assignment:13067406-sub-65",
+                "loilo:assignment-overdue:box-muted-2",
+                "box-muted-3",
+            ],
+        )
+        collected = {
+            "collected_at": "2026-12-16T11:00:00+09:00",
+            "run_date": "2026-12-16",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo_submission",
+                    "external_id": "13067406-sub-65",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "関係詞確認。",
+                    "due_date": "2026-12-08",
+                    "due_time": "22:00",
+                    "submitted": False,
+                },
+                {
+                    "source": "loilo_submission",
+                    "external_id": "box-muted-2",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "別課題2",
+                    "due_date": "2026-12-09",
+                    "submitted": False,
+                },
+                {
+                    "source": "loilo_submission",
+                    "external_id": "box-muted-3",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "別課題3",
+                    "due_date": "2026-12-10",
+                    "submitted": False,
+                },
+                {
+                    "source": "loilo_submission",
+                    "external_id": "13067406-sub-64",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "L22WORKBOOk",
+                    "due_date": "2026-12-09",
+                    "due_time": "22:00",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        desired = sync_planner.build_desired_events(collected, cfg)
+        overdue_sids = {ev["sync_id"] for ev in desired if ev["kind"] == "assignment-overdue"}
+        main_sids = {ev["sync_id"] for ev in desired if ev["kind"] == "assignment"}
+
+        # Muted items do NOT create [遅れ], non-muted L22 WORKBOOK DOES
+        self.assertEqual(overdue_sids, {"loilo:assignment-overdue:13067406-sub-64"})
+        # Main due-date events are still preserved
+        self.assertIn("loilo:assignment:13067406-sub-65", main_sids)
+        # Repo config.json includes muted_sync_ids with 関係詞確認 sync_id
+        repo_cfg = json.loads((PROJECT_ROOT / "config.json").read_text(encoding="utf-8"))
+        self.assertIn("loilo:assignment:13067406-sub-65", repo_cfg.get("muted_sync_ids") or [])
+
 
 if __name__ == "__main__":
     unittest.main()
