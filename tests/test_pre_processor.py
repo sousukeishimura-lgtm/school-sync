@@ -1078,6 +1078,77 @@ class TestPreProcessor(unittest.TestCase):
         self.assertIn("is_ocr_only", normal_ref)
         self.assertIn("ocr_conf", normal_ref)
 
+    def test_reconcile_timeline_assignments_by_subject_and_due_date(self) -> None:
+        items = [
+            {
+                "source": "loilo_submission",
+                "external_id": "sub-60",
+                "subject": "論理・表現Ⅰ",
+                "title": "[ロイロ課題] 論理・表現Ⅰ: 60",
+                "due_date": "2026-12-13",
+                "submitted": True,
+            },
+            {
+                "source": "loilo_submission",
+                "external_id": "sub-61",
+                "subject": "論理・表現Ⅰ",
+                "title": "[ロイロ課題] 論理・表現Ⅰ: 61",
+                "due_date": "2026-12-13",
+                "submitted": True,
+            },
+            {
+                "source": "loilo_submission",
+                "external_id": "sub-l23",
+                "subject": "論理・表現Ⅰ",
+                "title": "[ロイロ課題] 論理・表現Ⅰ: L23 Exercises",
+                "due_date": "2026-12-13",
+                "submitted": True,
+            },
+            {
+                "source": "loilo_submission",
+                "external_id": "sub-l22",
+                "subject": "論理・表現Ⅰ",
+                "title": "[ロイロ課題] 論理・表現Ⅰ: L22 WORKBOOK",
+                "due_date": "2026-12-09",
+                "submitted": False,
+            },
+            {
+                "source": "loilo_timeline",
+                "subject": "論理・表現Ⅰ",
+                "title": "提出物(プリント60・61、Exercises L23)",
+                "due_date": "2026-12-13",
+                "submitted": False,
+            },
+            {
+                "source": "loilo_timeline",
+                "subject": "論理・表現Ⅰ",
+                "title": "L22 WORKBOOK 提出",
+                "due_date": "2026-12-09",
+                "submitted": False,
+            },
+            {
+                "source": "loilo_timeline",
+                "subject": "英コミⅠ",
+                "title": "週末課題(TOPIC 1)",
+                "due_date": "2026-12-14",
+                "submitted": False,
+            },
+        ]
+        reconciled = pre_processor.reconcile_timeline_assignments(items)
+        by_title = {x["title"]: x for x in reconciled if x["source"] == "loilo_timeline"}
+
+        # All matching submission boxes submitted -> timeline marked submitted & verified
+        self.assertTrue(by_title["提出物(プリント60・61、Exercises L23)"]["submitted"])
+        self.assertTrue(by_title["提出物(プリント60・61、Exercises L23)"]["submission_verified"])
+
+        # Matching submission box still unsubmitted -> timeline stays unsubmitted & verified
+        self.assertFalse(by_title["L22 WORKBOOK 提出"]["submitted"])
+        self.assertTrue(by_title["L22 WORKBOOK 提出"]["submission_verified"])
+
+        # No matching submission box -> submission_verified is False
+        self.assertFalse(by_title["週末課題(TOPIC 1)"]["submitted"])
+        self.assertFalse(by_title["週末課題(TOPIC 1)"]["submission_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

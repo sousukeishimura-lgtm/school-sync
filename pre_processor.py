@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -833,6 +834,58 @@ def parse_ai_json_text(raw_text: str) -> dict[str, Any]:
     return data
 
 
+def _norm_reconcile_text(value: Any) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")).strip()).lower()
+
+
+def reconcile_timeline_assignments(assignments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Reconcile loilo_timeline assignments against loilo_submission boxes by (subject, due_date)."""
+    submission_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in assignments:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("source") or "").strip().lower()
+        due = _valid_date_str(item.get("due_date"))
+        if src != "loilo_submission" or not due:
+            continue
+        subj_key = _norm_reconcile_text(item.get("subject"))
+        submission_groups.setdefault((subj_key, due), []).append(item)
+
+    reconciled: list[dict[str, Any]] = []
+    for item in assignments:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("source") or "").strip().lower()
+        if src != "loilo_timeline":
+            reconciled.append(item)
+            continue
+
+        updated = dict(item)
+        due = _valid_date_str(updated.get("due_date"))
+        subj_key = _norm_reconcile_text(updated.get("subject"))
+        candidates = submission_groups.get((subj_key, due), []) if due else []
+        if candidates:
+            tl_norm = _norm_reconcile_text(updated.get("title"))
+            tl_nums = set(re.findall(r"\d+", tl_norm))
+            matched: list[dict[str, Any]] = []
+            for box in candidates:
+                box_norm = _norm_reconcile_text(box.get("title"))
+                box_nums = set(re.findall(r"\d+", box_norm))
+                if (box_nums and tl_nums and box_nums.issubset(tl_nums)) or (
+                    len(box_norm) >= 3 and (box_norm in tl_norm or tl_norm in box_norm)
+                ):
+                    matched.append(box)
+            target_boxes = matched if matched else candidates
+            all_submitted = all(_cfg_bool(b.get("submitted", False)) for b in target_boxes)
+            updated["submission_verified"] = True
+            if all_submitted:
+                updated["submitted"] = True
+        else:
+            updated["submission_verified"] = False
+        reconciled.append(updated)
+    return reconciled
+
+
 def cmd_check_state(args: argparse.Namespace) -> int:
     raw = load_json_safe(Path(args.raw), {})
     last_state = load_json_safe(Path(args.last_state), {})
@@ -1105,7 +1158,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "run_date": run_date_str,
             "sources": sources_obj,
             "ai_partial_failure": batch_truncated,
-            "assignments": bypassed_assignments + cached_assignments,
+            "assignments": reconcile_timeline_assignments(bypassed_assignments + cached_assignments),
             "events": cached_events,
             "notices": bypass_notices[:10],
         }
@@ -1353,14 +1406,17 @@ def cmd_merge(args: argparse.Namespace) -> int:
             },
         )
 
+    raw_merged_assignments = (
+        (meta.get("bypassed_assignments") if isinstance(meta.get("bypassed_assignments"), list) else [])
+        + (meta.get("cached_assignments") if isinstance(meta.get("cached_assignments"), list) else [])
+        + new_assignments
+    )
     collected = {
         "collected_at": now.isoformat(),
         "run_date": run_date,
         "sources": meta.get("sources") or {},
         "ai_partial_failure": ai_partial_failure,
-        "assignments": (meta.get("bypassed_assignments") if isinstance(meta.get("bypassed_assignments"), list) else [])
-        + (meta.get("cached_assignments") if isinstance(meta.get("cached_assignments"), list) else [])
-        + new_assignments,
+        "assignments": reconcile_timeline_assignments(raw_merged_assignments),
         "events": (meta.get("cached_events") if isinstance(meta.get("cached_events"), list) else []) + new_events,
         "notices": all_notices[:10],
     }

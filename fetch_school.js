@@ -152,6 +152,29 @@ function extractLoiLoMainArea(raw) {
   return txt.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+function loadSyncWindowPastDays(configPath = path.join(BASE_DIR, 'config.json')) {
+  try {
+    if (!fs.existsSync(configPath)) return 14;
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const raw = parsed && typeof parsed === 'object' ? parsed.sync_window_past_days : undefined;
+    const n = Number(raw);
+    if (raw === undefined || raw === '' || typeof raw === 'boolean' || !Number.isFinite(n)) {
+      return 14;
+    }
+    return Math.min(365, Math.max(0, Math.floor(n)));
+  } catch {
+    return 14;
+  }
+}
+
+function isLoiLoDeadlineLine(line) {
+  return (
+    /^(?:今日|明日|明後日)(?:\s+\d{1,2}:\d{2}|\s*締切|$)/.test(line) ||
+    /^(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:\([^)]*\))?(?:\s+\d{1,2}:\d{2}|\s*締切|$)/.test(line) ||
+    /^\d{1,2}:\d{2}(?:\s*締切)?$/.test(line)
+  );
+}
+
 function parseLoiLoActiveBoxes(subText) {
   if (!subText) return [];
   const lines = subText
@@ -171,11 +194,7 @@ function parseLoiLoActiveBoxes(subText) {
   for (let i = 0; i < activeLines.length; i++) {
     const cur = activeLines[i];
     const next = activeLines[i + 1] || '';
-    const looksLikeDeadline =
-      /^(?:今日|明日|明後日)(?:\s+\d{1,2}:\d{2}|\s*締切|$)/.test(next) ||
-      /^(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:\([^)]*\))?(?:\s+\d{1,2}:\d{2}|\s*締切|$)/.test(next) ||
-      /^\d{1,2}:\d{2}(?:\s*締切)?$/.test(next);
-    if (looksLikeDeadline) {
+    if (isLoiLoDeadlineLine(next)) {
       boxes.push({ title: cur, deadline_text: next });
       i += 1;
     } else {
@@ -183,6 +202,93 @@ function parseLoiLoActiveBoxes(subText) {
     }
   }
   return boxes;
+}
+
+function parseLoiLoRecentSubmissionBoxes(
+  subText,
+  { nowDate = new Date(), pastDays = 14, maxClosedBoxes = 15 } = {}
+) {
+  if (!subText) return [];
+  const active = parseLoiLoActiveBoxes(subText).map((b) => ({
+    title: b.title,
+    deadline_text: b.deadline_text,
+    is_closed: false,
+  }));
+  const limitPastDays = Math.min(365, Math.max(0, Number.isFinite(Number(pastDays)) ? Math.floor(Number(pastDays)) : 14));
+  if (limitPastDays <= 0) return active;
+
+  const lines = subText
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const jstNow = new Date(nowDate.getTime() + 9 * 60 * 60 * 1000);
+  const todayUtcMs = Date.UTC(jstNow.getUTCFullYear(), jstNow.getUTCMonth(), jstNow.getUTCDate());
+  const headerRe = /^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\([^)]*\))?(?:\s+(\d{1,2}:\d{2}))?(?:\s*締切)?$/;
+  const seenTitles = new Set(active.map((b) => b.title));
+  const closed = [];
+
+  let inClosedRange = false;
+  let curHeaderDateText = '';
+  let curHeaderYmd = '';
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const hm = line.match(headerRe);
+    if (hm) {
+      const y = Number(hm[1]);
+      const m = Number(hm[2]);
+      const d = Number(hm[3]);
+      const candUtcMs = Date.UTC(y, m - 1, d);
+      const candCheck = new Date(candUtcMs);
+      const validDate =
+        candCheck.getUTCFullYear() === y &&
+        candCheck.getUTCMonth() === m - 1 &&
+        candCheck.getUTCDate() === d;
+      const diffDays = validDate ? (todayUtcMs - candUtcMs) / 86400000 : -1;
+      if (validDate && diffDays >= 0 && diffDays <= limitPastDays) {
+        inClosedRange = true;
+        curHeaderDateText = line;
+        curHeaderYmd = `${y}年${m}月${d}日`;
+      } else {
+        inClosedRange = false;
+        curHeaderDateText = '';
+        curHeaderYmd = '';
+      }
+      continue;
+    }
+
+    if (!inClosedRange) continue;
+    if (line === '募集中' || line === '提出箱' || line === '締切なし' || line.includes('募集中の提出箱はありません')) {
+      continue;
+    }
+    if (isLoiLoDeadlineLine(line)) continue;
+
+    const next = lines[i + 1] || '';
+    let deadlineText = curHeaderDateText;
+    if (next && !headerRe.test(next) && isLoiLoDeadlineLine(next)) {
+      if (/^\d{1,2}:\d{2}(?:\s*締切)?$/.test(next)) {
+        deadlineText = `${curHeaderYmd} ${next}`;
+      } else if (/^\d{1,2}月\d{1,2}日/.test(next)) {
+        const yMatch = curHeaderYmd.match(/^(\d{4})年/);
+        deadlineText = yMatch ? `${yMatch[1]}年${next}` : next;
+      } else {
+        deadlineText = next;
+      }
+      i += 1;
+    }
+
+    if (!seenTitles.has(line) && closed.length < maxClosedBoxes) {
+      seenTitles.add(line);
+      closed.push({
+        title: line,
+        deadline_text: deadlineText,
+        is_closed: true,
+      });
+    }
+  }
+
+  return [...active, ...closed];
 }
 
 function isRecentTimelineEntry(dateLine, nowDate = new Date(), lookbackDays = 10) {
@@ -1878,7 +1984,8 @@ async function fetchLoilo(page, context, creds, options = {}) {
       result.visited_courses.push(meta.name);
 
       const subMain = extractLoiLoMainArea(courseData.subRaw);
-      const activeBoxes = parseLoiLoActiveBoxes(subMain);
+      const pastDays = loadSyncWindowPastDays();
+      const activeBoxes = parseLoiLoRecentSubmissionBoxes(subMain, { pastDays });
 
       for (const box of activeBoxes) {
         const boxDetail = await page.evaluate(
@@ -1915,7 +2022,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
         const externalId = subMatch ? `${subMatch[1]}-sub-${subMatch[2]}` : '';
         const detailMain = extractLoiLoMainArea(boxDetail.body);
 
-        let submitted = /提出済/.test(meta.badge) && !/募集中/.test(meta.badge);
+        let submitted = !box.is_closed && /提出済/.test(meta.badge) && !/募集中/.test(meta.badge);
         if (!submitted && result.student_name) {
           const lines = detailMain
             .split('\n')
@@ -1941,6 +2048,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
           external_id: externalId,
           url: boxDetail.url,
           submitted,
+          is_closed: Boolean(box.is_closed),
         });
       }
 
@@ -2741,7 +2849,9 @@ module.exports = {
   SELECTORS,
   cleanClassiText,
   extractLoiLoMainArea,
+  loadSyncWindowPastDays,
   parseLoiLoActiveBoxes,
+  parseLoiLoRecentSubmissionBoxes,
   isRecentTimelineEntry,
   parseTimelineDateMs,
   sortOcrCandidatesNewestFirst,

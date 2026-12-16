@@ -625,6 +625,122 @@ def _find_external_id_existing_match(
     return fallback_sid
 
 
+def _is_hash_sync_id(sync_id: str) -> bool:
+    parts = sync_id.split(":", 2)
+    if len(parts) != 3:
+        return False
+    return bool(HEX_HASH_RE.match(parts[2]))
+
+
+def _norm_reconcile_text(value: Any) -> str:
+    return re.sub(r"\s+", "", _norm_text(value)).lower()
+
+
+def _reconcile_timeline_assignments(assignments: List[Any]) -> List[Dict[str, Any]]:
+    """Reconcile loilo_timeline assignments against loilo_submission boxes by (subject, due_date)."""
+    submission_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for item in assignments:
+        if not isinstance(item, dict):
+            continue
+        raw_src = _norm_text(item.get("source")).lower()
+        due_obj = _parse_date(item.get("due_date"))
+        if raw_src != "loilo_submission" or not due_obj:
+            continue
+        subj_key = _norm_reconcile_text(item.get("subject"))
+        submission_groups.setdefault((subj_key, due_obj.isoformat()), []).append(item)
+
+    out: List[Dict[str, Any]] = []
+    for item in assignments:
+        if not isinstance(item, dict):
+            continue
+        raw_src = _norm_text(item.get("source")).lower()
+        if raw_src != "loilo_timeline":
+            out.append(item)
+            continue
+        updated = dict(item)
+        due_obj = _parse_date(updated.get("due_date"))
+        subj_key = _norm_reconcile_text(updated.get("subject"))
+        candidates = submission_groups.get((subj_key, due_obj.isoformat()), []) if due_obj else []
+        if candidates:
+            tl_norm = _norm_reconcile_text(updated.get("title"))
+            tl_nums = set(re.findall(r"\d+", tl_norm))
+            matched = []
+            for box in candidates:
+                box_norm = _norm_reconcile_text(box.get("title"))
+                box_nums = set(re.findall(r"\d+", box_norm))
+                if (box_nums and tl_nums and box_nums.issubset(tl_nums)) or (
+                    len(box_norm) >= 3 and (box_norm in tl_norm or tl_norm in box_norm)
+                ):
+                    matched.append(box)
+            target_boxes = matched if matched else candidates
+            all_submitted = all(_cfg_bool(b.get("submitted", False)) for b in target_boxes)
+            updated["submission_verified"] = True
+            if all_submitted:
+                updated["submitted"] = True
+        elif "submission_verified" not in updated:
+            updated["submission_verified"] = False
+        out.append(updated)
+    return out
+
+
+def _find_fuzzy_desired_match_index(
+    ev_obj: Dict[str, Any],
+    desired: List[Dict[str, Any]],
+    threshold: float,
+) -> Optional[int]:
+    """Find an already-claimed desired event that is a fuzzy duplicate of ev_obj on the same date."""
+    cand_summary = ev_obj.get("summary") or ""
+    cand_norm, cand_subj, cand_body = _split_subject_and_body_for_fuzzy(cand_summary)
+    cand_date = ev_obj.get("target_date") or ""
+    if not cand_norm or not cand_date:
+        return None
+
+    desired_kind = ev_obj.get("kind")
+    desired_family = _source_family(ev_obj.get("source"))
+    cand_is_notice_tag = bool(NOTICE_TAG_RE.search(_norm_text(cand_summary)))
+    cand_is_overdue_tag = bool(OVERDUE_TAG_RE.search(_norm_text(cand_summary)))
+    cand_all_day = bool(ev_obj.get("all_day"))
+    cand_time = _extract_start_hhmm_jst(ev_obj.get("start"), cand_all_day)
+    cand_numbers = re.findall(r"\d+", cand_norm)
+    cand_ext = ev_obj.get("external_id") or ""
+
+    best_idx: Optional[int] = None
+    best_score = 0.0
+    for idx, d in enumerate(desired):
+        if d.get("kind") != desired_kind:
+            continue
+        if desired_kind != "event" and _source_family(d.get("source")) != desired_family:
+            continue
+        if (d.get("target_date") or "") != cand_date:
+            continue
+        d_ext = d.get("external_id") or ""
+        if cand_ext and d_ext and cand_ext != d_ext:
+            continue
+        d_summary = d.get("summary") or ""
+        if bool(NOTICE_TAG_RE.search(_norm_text(d_summary))) != cand_is_notice_tag:
+            continue
+        if bool(OVERDUE_TAG_RE.search(_norm_text(d_summary))) != cand_is_overdue_tag:
+            continue
+        d_all_day = bool(d.get("all_day"))
+        d_time = _extract_start_hhmm_jst(d.get("start"), d_all_day)
+        if cand_all_day != d_all_day:
+            continue
+        if not cand_all_day and cand_time is not None and d_time is not None and cand_time != d_time:
+            continue
+        d_norm, d_subj, d_body = _split_subject_and_body_for_fuzzy(d_summary)
+        if not d_norm:
+            continue
+        if cand_numbers != re.findall(r"\d+", d_norm):
+            continue
+        score = _fuzzy_pair_score(cand_norm, d_norm)
+        if (bool(cand_subj) != bool(d_subj)) or (cand_subj and d_subj and cand_subj == d_subj):
+            score = max(score, _fuzzy_pair_score(cand_body, d_body))
+        if score >= threshold and score > best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx
+
+
 def _claim_desired_event(
     *,
     ev_obj: Dict[str, Any],
@@ -637,7 +753,7 @@ def _claim_desired_event(
     fuzzy_threshold: float,
     desired: List[Dict[str, Any]],
 ) -> bool:
-    """Deduplicate identical items (external_id first) and disambiguate colliding container sync_ids."""
+    """Deduplicate identical items (external_id first, then desired fuzzy with stable ID priority) and disambiguate colliding container sync_ids."""
     ext_id = ev_obj.get("external_id") or ""
     ext_key = (
         (ev_obj.get("source", ""), ev_obj["kind"], ext_id, ev_obj.get("target_date", "") if ev_obj["kind"] == "event" else "")
@@ -648,6 +764,29 @@ def _claim_desired_event(
         return False
     if signature in claimed_signatures:
         return False
+    dup_desired_idx = _find_fuzzy_desired_match_index(ev_obj, desired, fuzzy_threshold)
+    if dup_desired_idx is not None:
+        existing_d = desired[dup_desired_idx]
+        if existing_d.get("has_stable_id") or not ev_obj.get("has_stable_id"):
+            return False
+        # Replace lower-priority ID-less desired item with stable-ID item
+        old_sid = existing_d["sync_id"]
+        claimed_sync_ids.discard(old_sid)
+        if ev_obj["sync_id"] not in existing_index:
+            matched_sid = _find_external_id_existing_match(ev_obj, existing_index, claimed_sync_ids)
+            if not matched_sid:
+                matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
+            if matched_sid:
+                ev_obj = _rebind_sync_id(ev_obj, matched_sid)
+        if ev_obj["sync_id"] in claimed_sync_ids:
+            claimed_sync_ids.add(old_sid)
+            return False
+        if ext_key:
+            claimed_external_ids.add(ext_key)
+        claimed_signatures.add(signature)
+        claimed_sync_ids.add(ev_obj["sync_id"])
+        desired[dup_desired_idx] = ev_obj
+        return True
     if ev_obj["sync_id"] not in existing_index:
         matched_sid = _find_external_id_existing_match(ev_obj, existing_index, claimed_sync_ids)
         if not matched_sid:
@@ -800,6 +939,11 @@ def build_desired_events(
     # relative to the run date are skipped.
     notice_days_before = min(60, _cfg_int(config.get("assignment_notice_days_before", 3), 3))
     overdue_carryover_enabled = _cfg_bool(config.get("assignment_overdue_carryover", True), True)
+    muted_sync_ids = {
+        _norm_text(x)
+        for x in _as_list(config.get("muted_sync_ids"))
+        if _norm_text(x)
+    }
     run_date_obj = collected_dt.date()
     existing_index = existing_map or {}
 
@@ -810,12 +954,26 @@ def build_desired_events(
     deferred_future_notes: List[str] = []
     demoted_event_notices: List[Dict[str, Any]] = []
 
-    assignments = _as_list(collected.get("assignments"))
+    raw_assignments = _reconcile_timeline_assignments(_as_list(collected.get("assignments")))
+    # Process stable-ID assignments (external_id / canonical URL) before ID-less items
+    # so desired-level fuzzy dedup always prioritizes stable IDs.
+    assignments = sorted(
+        raw_assignments,
+        key=lambda x: (
+            0
+            if (
+                _norm_text(x.get("external_id"))
+                or extract_url_stable_id(_norm_text(x.get("url")))
+            )
+            else 1
+        ),
+    )
     valid_assignments_for_digest: List[Dict[str, Any]] = []
     for item in assignments:
         if not isinstance(item, dict):
             continue
-        source = _norm_text(item.get("source")).lower()
+        raw_source = _norm_text(item.get("source")).lower()
+        source = raw_source
         if source not in ("classi", "loilo"):
             source = "classi" if "classi" in source else "loilo" if "loilo" in source or "ロイロ" in source else "school"
         title = _norm_text(item.get("title"))
@@ -824,6 +982,7 @@ def build_desired_events(
             continue
         subject = _norm_text(item.get("subject"))
         submitted = _cfg_bool(item.get("submitted", False))
+        unverified_timeline = (raw_source == "loilo_timeline") and (not _cfg_bool(item.get("submission_verified", False)))
         due_time = _parse_hhmm(item.get("due_time"))
         url = _norm_text(item.get("url"))
         details = _norm_text(item.get("details") or item.get("notes") or item.get("note"))
@@ -1047,6 +1206,16 @@ def build_desired_events(
                     f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title))}"
                 )
                 overdue_stable = False
+            is_muted_overdue = bool(
+                muted_sync_ids
+                and (
+                    sync_id in muted_sync_ids
+                    or overdue_sync_id in muted_sync_ids
+                    or (ext_slug and ext_slug in muted_sync_ids)
+                )
+            )
+            if is_muted_overdue or (unverified_timeline and not submitted):
+                continue
             overdue_summary = (
                 f"{status_prefix}[遅れ]{tag} {subj_part}{clean_title}"
                 f"（{due_date_obj.isoformat()}締切）"
@@ -1090,6 +1259,8 @@ def build_desired_events(
                     existing_overdue_sid = _find_fuzzy_existing_match(
                         overdue_ev, existing_index, claimed_sync_ids, fuzzy_threshold
                     )
+            if existing_overdue_sid and existing_overdue_sid in muted_sync_ids:
+                continue
 
             # Create a single all-day carryover event on run_date for unsubmitted
             # overdue assignments. If submitted, never create a new one, but update
@@ -1574,6 +1745,76 @@ def compute_sync_plan(
                     "commands": [_build_delete_argv(cal_id, dup["event_id"], backend=cli_backend)],
                 }
             )
+
+    # Cross-sync_id duplicate cleanup: if a stable-ID desired event coexists with an
+    # unclaimed hash-ID existing event on the same date, same source, same kind/tags,
+    # same time, same number tokens, and high fuzzy similarity, delete the hash-ID duplicate.
+    fuzzy_threshold = min(1.0, max(0.5, _cfg_float(_as_dict(config).get("fuzzy_dedup_threshold", 0.78), 0.78)))
+    desired_sync_ids = {ev["sync_id"] for ev in desired}
+    deleted_event_ids = {
+        a.get("event_id") for a in actions if a.get("action") == "delete" and a.get("event_id")
+    }
+    for ev in desired:
+        sid = ev["sync_id"]
+        if _is_hash_sync_id(sid):
+            continue
+        ev_summary = ev.get("summary") or ""
+        cand_norm, cand_subj, cand_body = _split_subject_and_body_for_fuzzy(ev_summary)
+        cand_date = ev.get("target_date") or ""
+        if not cand_norm or not cand_date:
+            continue
+        ev_kind = ev.get("kind")
+        ev_family = _source_family(ev.get("source"))
+        ev_is_notice = bool(NOTICE_TAG_RE.search(_norm_text(ev_summary)))
+        ev_is_overdue = bool(OVERDUE_TAG_RE.search(_norm_text(ev_summary)))
+        ev_all_day = bool(ev.get("all_day"))
+        ev_time = _extract_start_hhmm_jst(ev.get("start"), ev_all_day)
+        ev_numbers = re.findall(r"\d+", cand_norm)
+
+        for ex_sid, ex in existing_map.items():
+            if ex_sid in desired_sync_ids or not _is_hash_sync_id(ex_sid):
+                continue
+            if ex.get("kind") != ev_kind:
+                continue
+            if _source_family(ex.get("source")) != ev_family:
+                continue
+            if (ex.get("date") or "") != cand_date:
+                continue
+            if bool(ex.get("is_notice_tag")) != ev_is_notice:
+                continue
+            if bool(ex.get("is_overdue_tag")) != ev_is_overdue:
+                continue
+            ex_all_day = bool(ex.get("all_day"))
+            if ex_all_day != ev_all_day:
+                continue
+            if not ev_all_day and ev_time is not None and ex.get("start_hhmm") is not None and ex.get("start_hhmm") != ev_time:
+                continue
+            ex_norm, ex_subj, ex_body = ex.get("fuzzy_parts") or _split_subject_and_body_for_fuzzy(ex.get("summary"))
+            if not ex_norm:
+                continue
+            if (ex.get("numbers") if "numbers" in ex else re.findall(r"\d+", ex_norm)) != ev_numbers:
+                continue
+            score = _fuzzy_pair_score(cand_norm, ex_norm)
+            if (bool(cand_subj) != bool(ex_subj)) or (cand_subj and ex_subj and cand_subj == ex_subj):
+                score = max(score, _fuzzy_pair_score(cand_body, ex_body))
+            if score < fuzzy_threshold:
+                continue
+
+            for dup_entry in [ex] + list(ex.get("_extra_entries") or []):
+                dup_eid = dup_entry.get("event_id")
+                if not dup_eid or dup_eid in deleted_event_ids:
+                    continue
+                deleted_event_ids.add(dup_eid)
+                counts["delete"] = counts.get("delete", 0) + 1
+                actions.append(
+                    {
+                        "action": "delete",
+                        "sync_id": ex_sid,
+                        "event_id": dup_eid,
+                        "summary": dup_entry.get("summary") or ev_summary,
+                        "commands": [_build_delete_argv(cal_id, dup_eid, backend=cli_backend)],
+                    }
+                )
 
     return {
         "calendar_id": cal_id,
