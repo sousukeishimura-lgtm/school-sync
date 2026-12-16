@@ -48,7 +48,9 @@ _agy_ensure_keyring() {
     # wait. AGY_KEYRING_FORCE_REPAIR=1 bypasses the marker.
     local _agy_fail_marker="$HOME/.cache/agy-keyring-repair-failed"
     if [ "${AGY_KEYRING_FORCE_REPAIR:-}" != "1" ] && [ -f "$_agy_fail_marker" ]; then
-      local _agy_marker_age=$(( $(date +%s) - $(stat -c %Y "$_agy_fail_marker" 2>/dev/null || echo 0) ))
+      local _agy_marker_mtime=0
+      _agy_marker_mtime="$(stat -c %Y "$_agy_fail_marker" 2>/dev/null || stat -f %m "$_agy_fail_marker" 2>/dev/null || echo 0)"
+      local _agy_marker_age=$(( $(date +%s) - _agy_marker_mtime ))
       if [ "$_agy_marker_age" -ge 0 ] && [ "$_agy_marker_age" -lt 1800 ]; then
         echo "ensure-keyring: keyring tools missing; repair already failed recently, skipping apt wait" >&2
         return 1
@@ -122,8 +124,11 @@ _agy_ensure_keyring() {
       DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --session --fork --print-address=1 2>/dev/null || true)"
       export DBUS_SESSION_BUS_ADDRESS
       if [ -n "$DBUS_SESSION_BUS_ADDRESS" ]; then
-        printf '%s' "$DBUS_SESSION_BUS_ADDRESS" > "$_agy_bus_file.tmp.$$" \
-          && mv -f "$_agy_bus_file.tmp.$$" "$_agy_bus_file" || true
+        (
+          umask 077
+          printf '%s' "$DBUS_SESSION_BUS_ADDRESS" > "$_agy_bus_file.tmp.$$" \
+            && mv -f "$_agy_bus_file.tmp.$$" "$_agy_bus_file"
+        ) || rm -f "$_agy_bus_file.tmp.$$" 2>/dev/null || true
       fi
     fi
   fi

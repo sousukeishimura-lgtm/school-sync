@@ -1149,6 +1149,431 @@ class TestPreProcessor(unittest.TestCase):
         self.assertFalse(by_title["週末課題(TOPIC 1)"]["submitted"])
         self.assertFalse(by_title["週末課題(TOPIC 1)"]["submission_verified"])
 
+    def test_audit_fix_timetable_hint_extracts_column_oriented_weekday_rows(self) -> None:
+        real_tt = SCRIPT.parent / "docs" / "timetable-2026.md"
+        # Tuesday 2026-12-15 -> targets 火 and 水 (+ 金 mentioned in text)
+        hint = pre_processor.extract_timetable_hint(
+            real_tt, ["金曜の3限は時間割変更です"], dt.date(2026, 12, 15)
+        )
+        self.assertIsNotNone(hint)
+        assert hint is not None
+        self.assertIn("| 限 | 火 | 水 | 金 |", hint)
+        self.assertIn("英会話／ピエール・ジェイムズ", hint)
+        self.assertIn("家庭基礎／天本", hint)
+        self.assertNotIn("生物基礎／吉留", hint)  # Mon/Thu column omitted to save tokens
+
+        # Saturday fallback (no weekday mentioned) still returns actual period rows
+        sat_hint = pre_processor.extract_timetable_hint(real_tt, ["来週の補習について"], dt.date(2026, 12, 12))
+        self.assertIsNotNone(sat_hint)
+        assert sat_hint is not None
+        self.assertIn("物理基礎／白澤", sat_hint)
+
+    def test_audit_fix_check_state_morning_after_evening_rollover_returns_summary_only(self) -> None:
+        raw = self.root / "raw_ov.json"
+        last = self.root / "last_ov.json"
+        raw.write_text(
+            json.dumps({"content_hash": "same-h", "classi": {"status": "ok"}, "loilo": {"status": "ok"}}),
+            encoding="utf-8",
+        )
+        # Evening run on Dec 15 21:30 rolled summary_date to Dec 16, but run_date was Dec 15
+        last.write_text(
+            json.dumps({
+                "content_hash": "same-h",
+                "run_date": "2026-12-15",
+                "summary_date": "2026-12-16",
+                "synced_at": "2026-12-15T21:30:00+09:00",
+            }),
+            encoding="utf-8",
+        )
+        # Next morning Dec 16 07:00: summary_date is still Dec 16, but run_date changed -> summary_only!
+        res = json.loads(
+            run_cli(
+                "check-state", "--raw", str(raw), "--last-state", str(last),
+                "--config", str(self.config), "--now", "2026-12-16T07:00:00+09:00",
+            ).stdout
+        )
+        self.assertEqual(res["state"], "summary_only")
+
+        # Same day Dec 16 after syncing on Dec 16 -> noop
+        last.write_text(
+            json.dumps({
+                "content_hash": "same-h",
+                "run_date": "2026-12-16",
+                "summary_date": "2026-12-16",
+                "synced_at": "2026-12-16T07:00:00+09:00",
+            }),
+            encoding="utf-8",
+        )
+        res2 = json.loads(
+            run_cli(
+                "check-state", "--raw", str(raw), "--last-state", str(last),
+                "--config", str(self.config), "--now", "2026-12-16T09:00:00+09:00",
+            ).stdout
+        )
+        self.assertEqual(res2["state"], "noop")
+
+    def test_audit_fix_deadline_mixed_month_day_24h_period_trim_chunk_and_json_parser(self) -> None:
+        base = dt.date(2026, 12, 14)
+        # Mixed relative + M月D日 must defer to AI
+        due, tm, _ = pre_processor._extract_due_from_deadline({"deadline_text": "今日配布 12月20日締切"}, base)
+        self.assertIsNone(due)
+        self.assertIsNone(tm)
+        # 24:00 normalizes to 23:59
+        due2, tm2, _ = pre_processor._extract_due_from_deadline({"deadline_text": "明日 24:00"}, base)
+        self.assertEqual((due2, tm2), ("2026-12-15", "23:59"))
+        # Context time with 時まで when multiple times exist
+        due3, tm3, _ = pre_processor._extract_due_from_deadline({"deadline_text": "明日 9:00配布 17時まで"}, base)
+        self.assertEqual((due3, tm3), ("2026-12-15", "17:00"))
+
+        # apply_period_time recovers when start_time is invalid truthy string like "3限"
+        ev = pre_processor.apply_period_time({"period": "第3限目", "start_time": "3限", "end_time": ""}, pre_processor.DEFAULT_PERIOD_TIMES)
+        self.assertEqual(ev["start_time"], "10:40")
+        self.assertEqual(ev["end_time"], "11:25")
+
+        # split_classi_section_text never exceeds max_chunk_chars even with long first line or header
+        huge = "2026/12/14 10:00 " + ("あ" * 400) + "\n" + ("い" * 400)
+        chunks = pre_processor.split_classi_section_text(huge, max_chunk_chars=150)
+        self.assertTrue(all(len(c) <= 150 for c in chunks), msg=[len(c) for c in chunks])
+
+        # smart_trim preserves chronological position of partial important lines and respects max_chars
+        text = "12/20 提出締切 " + ("あ" * 100) + "\n" + ("通常行" * 20) + "\n12/21 テスト範囲 " + ("い" * 100)
+        trimmed = pre_processor.smart_trim(text, max_chars=140)
+        self.assertLessEqual(len(trimmed), 140)
+        self.assertIn("12/20", trimmed)
+
+        # parse_ai_json_text tolerates log lines containing braces before/after JSON
+        noisy = 'INFO: cfg={a=1}\n{"results": [{"ref_id": 1, "assignments": [], "events": [], "notices": []}]}\nDONE {ok}'
+        parsed = pre_processor.parse_ai_json_text(noisy)
+        self.assertEqual(len(parsed["results"]), 1)
+
+    def test_audit_fix_notices_deduped_and_capped_at_20(self) -> None:
+        raw = self.root / "raw_notices.json"
+        raw.write_text(
+            json.dumps({
+                "run_date": "2026-12-14",
+                "classi": {"status": "ok", "sections": {"notification": ["お知らせテスト"]}},
+                "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
+            }),
+            encoding="utf-8",
+        )
+        cache = self.root / "cache_n.json"
+        ai_in = self.root / "ai_in_n.json"
+        meta = self.root / "meta_n.json"
+        ai_out = self.root / "ai_out_n.json"
+        collected = self.root / "col_n.json"
+        run_cli("prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
+                "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected))
+        notices = [{"title": f"連絡{i}", "note": f"要点{i}"} for i in range(15)]
+        notices.append({"title": "連絡0", "note": "要点0"})  # duplicate
+        ai_out.write_text(json.dumps({"results": [{"ref_id": 1, "assignments": [], "events": [], "notices": notices}]}), encoding="utf-8")
+        run_cli("merge", "--meta", str(meta), "--ai-output", str(ai_out), "--cache", str(cache),
+                "--config", str(self.config), "--out-collected", str(collected))
+        col = json.loads(collected.read_text(encoding="utf-8"))
+        self.assertEqual(len(col["notices"]), 15)
+
+    def test_audit_fix_stage2_corrupt_collected_in_summary_only_falls_back_to_prepare(self) -> None:
+        import shutil
+
+        stage2_src = SCRIPT.parent / "scripts" / "run_stage2_optimized.sh"
+        work_repo = self.root / "repo_corrupt_col"
+        (work_repo / "scripts").mkdir(parents=True)
+        (work_repo / "data").mkdir(parents=True)
+        shutil.copy2(SCRIPT, work_repo / "pre_processor.py")
+        shutil.copy2(stage2_src, work_repo / "scripts" / "run_stage2_optimized.sh")
+        (work_repo / "config.json").write_text(
+            json.dumps({"morning_summary": {"evening_rollover_hour": 18}}), encoding="utf-8"
+        )
+        (work_repo / "data" / "raw_scrape.json").write_text(
+            json.dumps({
+                "run_date": "2026-12-15",
+                "content_hash": "same-h",
+                "classi": {"status": "ok", "sections": {}},
+                "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
+            }),
+            encoding="utf-8",
+        )
+        # Previous day -> check-state returns summary_only
+        (work_repo / "data" / "last_synced_state.json").write_text(
+            json.dumps({"content_hash": "same-h", "summary_date": "2000-01-01", "run_date": "2000-01-01"}),
+            encoding="utf-8",
+        )
+        # Corrupt collected.json must NOT crash stage2; it should fall back to prepare & rebuild collected.json!
+        (work_repo / "data" / "collected.json").write_text("{corrupt json", encoding="utf-8")
+        (work_repo / "sync_planner.py").write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "d = Path('data')\n"
+            "if '--help' in args:\n"
+            "    print('stub')\n"
+            "elif '--print-window' in args:\n"
+            "    print(json.dumps({'existing_events_cmd': 'printf \"[]\" > data/existing_events.json'}))\n"
+            "elif '--record-synced' in args:\n"
+            "    print('ok')\n"
+            "elif '--print-3lines' in args:\n"
+            "    print('取得: 0件 / 新規登録: 0件 / 重複スキップ: 0件\\n主な内容: なし\\n要確認: なし')\n"
+            "else:\n"
+            "    (d / 'sync_plan.json').write_text('{}', encoding='utf-8')\n"
+            "    (d / 'sync_commands.sh').write_text('#!/usr/bin/env bash\\nexit 0\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env.update({"REPO_DIR": str(work_repo), "FORCE_SYNC": "false", "PYTHON_BIN": sys.executable})
+        p = subprocess.run(
+            ["bash", str(work_repo / "scripts" / "run_stage2_optimized.sh")],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p.returncode, 0, msg=p.stderr)
+        self.assertIn("falling back to prepare", p.stderr)
+        rebuilt = json.loads((work_repo / "data" / "collected.json").read_text(encoding="utf-8"))
+        self.assertEqual(rebuilt["run_date"], "2026-12-15")
+
+    def test_review_fix_deadline_duration_pm_compact_timetable_multiperiod_chunk_and_refresh(self) -> None:
+        base = dt.date(2026, 12, 14)
+        # Duration ("1時間") and period ("3時限目") must NOT be misparsed as clock times
+        self.assertEqual(
+            pre_processor._extract_due_from_deadline({"deadline_text": "明日 (目安1時間)"}, base)[:2],
+            ("2026-12-15", None),
+        )
+        self.assertEqual(
+            pre_processor._extract_due_from_deadline({"deadline_text": "明日 3時限目"}, base)[:2],
+            ("2026-12-15", None),
+        )
+        # 12-hour PM/AM expressions convert properly to 24-hour HH:MM
+        self.assertEqual(
+            pre_processor._extract_due_from_deadline({"deadline_text": "明日 午後5時"}, base)[:2],
+            ("2026-12-15", "17:00"),
+        )
+        self.assertEqual(
+            pre_processor._extract_due_from_deadline({"deadline_text": "明日 午後12時30分"}, base)[:2],
+            ("2026-12-15", "12:30"),
+        )
+        self.assertEqual(
+            pre_processor._extract_due_from_deadline({"deadline_text": "明日 午前12時"}, base)[:2],
+            ("2026-12-15", "00:00"),
+        )
+
+        # Multi-period ranges ("3-4限", "3〜4限") map to first period start .. last period end
+        ev_rng = pre_processor.apply_period_time({"period": "3-4限", "start_time": "", "end_time": ""}, pre_processor.DEFAULT_PERIOD_TIMES)
+        self.assertEqual(ev_rng["start_time"], "10:40")
+        self.assertEqual(ev_rng["end_time"], "12:20")
+
+        # split_classi_section_text must not emit an orphan header-only chunk
+        text = "2026/12/14\n" + ("あ" * 95) + "\n" + ("い" * 95)
+        chunks = pre_processor.split_classi_section_text(text, max_chunk_chars=100)
+        self.assertTrue(all(len(c) <= 100 for c in chunks), msg=[len(c) for c in chunks])
+        self.assertTrue(all(c.strip() != "2026/12/14" for c in chunks), msg=chunks)
+        self.assertTrue(all(c.startswith("2026/12/14\n") for c in chunks), msg=chunks)
+
+        # Compact Markdown timetable header "|限|月|..." without leading spaces still parses
+        compact_tt = self.root / "compact_tt.md"
+        compact_tt.write_text("# 時間割\n|限|月|火|水|\n|---|---|---|---|\n|1|物理|数学|英語|\n", encoding="utf-8")
+        hint = pre_processor.extract_timetable_hint(compact_tt, ["1限の時間割変更"], dt.date(2026, 12, 15))
+        self.assertIsNotNone(hint)
+        assert hint is not None
+        self.assertIn("| 限 | 火 | 水 |", hint)
+        self.assertIn("| 1 | 数学 | 英語 |", hint)
+
+        # refresh-summary rejects empty {} collected.json so stage2 falls back to prepare
+        empty_col = self.root / "empty_col.json"
+        empty_col.write_text("{}", encoding="utf-8")
+        p_ref = subprocess.run(
+            [sys.executable, str(SCRIPT), "refresh-summary", "--collected", str(empty_col), "--config", str(self.config)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(p_ref.returncode, 0)
+
+        # LoiLo submission title strips subject alias prefix cleanly
+        raw_alias = {
+            "run_date": "2026-12-14",
+            "classi": {"status": "ok", "sections": {}},
+            "loilo": {
+                "status": "ok",
+                "active_submissions": [
+                    {
+                        "course": "数I",
+                        "title": "数I: 週末プリント",
+                        "deadline_text": "12月18日 17:00",
+                        "submitted": False,
+                        "external_id": "sub-alias-1",
+                    }
+                ],
+                "recent_timeline": [],
+            },
+        }
+        bypassed, unstructured = pre_processor.extract_items_from_raw(raw_alias, dt.date(2026, 12, 14), {"数I": "数学Ⅰ"})
+        self.assertEqual(len(bypassed), 1)
+        self.assertEqual(len(unstructured), 0)
+        self.assertEqual(bypassed[0]["subject"], "数学Ⅰ")
+        self.assertEqual(bypassed[0]["title"], "[ロイロ課題] 数学Ⅰ: 週末プリント")
+
+        # run_stage2_optimized.sh strips ANTIGRAVITY_*/RPC_PROXY_* and handles huge --help without SIGPIPE
+        import shutil
+
+        stage2_src = SCRIPT.parent / "scripts" / "run_stage2_optimized.sh"
+        work_repo = self.root / "repo_sigpipe"
+        (work_repo / "scripts").mkdir(parents=True)
+        (work_repo / "data").mkdir(parents=True)
+        shutil.copy2(SCRIPT, work_repo / "pre_processor.py")
+        shutil.copy2(stage2_src, work_repo / "scripts" / "run_stage2_optimized.sh")
+        (work_repo / "config.json").write_text(json.dumps({"morning_summary": {"evening_rollover_hour": 18}}), encoding="utf-8")
+        (work_repo / "data" / "raw_scrape.json").write_text(
+            json.dumps({
+                "run_date": "2026-12-15",
+                "content_hash": "h-sigpipe",
+                "classi": {"status": "ok", "sections": {}},
+                "loilo": {"status": "ok", "active_submissions": [], "recent_timeline": []},
+            }),
+            encoding="utf-8",
+        )
+        (work_repo / "sync_planner.py").write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "d = Path('data')\n"
+            "if '--help' in args:\n"
+            "    print('--execute-plan\\n' + ('x' * 200000))\n"
+            "elif '--print-window' in args:\n"
+            "    print(json.dumps({'existing_events_cmd': 'printf \"[]\" > data/existing_events.json'}))\n"
+            "elif '--execute-plan' in args:\n"
+            "    leaked = [k for k in os.environ if k.startswith(('ANTIGRAVITY_', 'RPC_PROXY_'))]\n"
+            "    (d / 'exec_marker.txt').write_text('EXEC_PLAN:' + ','.join(leaked), encoding='utf-8')\n"
+            "elif '--record-synced' in args:\n"
+            "    print('ok')\n"
+            "elif '--print-3lines' in args:\n"
+            "    print('取得: 0件 / 新規登録: 0件 / 重複スキップ: 0件\\n主な内容: なし\\n要確認: なし')\n"
+            "else:\n"
+            "    (d / 'sync_plan.json').write_text('{}', encoding='utf-8')\n"
+            "    (d / 'sync_commands.sh').write_text('#!/usr/bin/env bash\\necho FALLBACK > data/exec_marker.txt\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env.update({
+            "REPO_DIR": str(work_repo),
+            "FORCE_SYNC": "1",
+            "PYTHON_BIN": sys.executable,
+            "ANTIGRAVITY_LEAK_TEST": "bad",
+            "RPC_PROXY_LEAK_TEST": "bad",
+        })
+        p_s2 = subprocess.run(
+            ["bash", str(work_repo / "scripts" / "run_stage2_optimized.sh")],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_s2.returncode, 0, msg=p_s2.stderr)
+        self.assertEqual((work_repo / "data" / "exec_marker.txt").read_text(encoding="utf-8"), "EXEC_PLAN:")
+
+    def test_final_fix_legacy_loilo_courses_alias_and_fullwidth_period_ranges(self) -> None:
+        # 1. Legacy loilo.courses[*].submissions normalizes subject aliases in title before prefix stripping
+        raw_legacy = {
+            "run_date": "2026-12-14",
+            "classi": {"status": "ok", "sections": {}},
+            "loilo": {
+                "status": "ok",
+                "courses": [
+                    {
+                        "name": "数I",
+                        "submissions": [
+                            {
+                                "title": "数I: 週末プリント",
+                                "deadline_text": "12月18日 17:00",
+                                "submitted": False,
+                                "external_id": "legacy-alias-1",
+                            },
+                            {
+                                "title": "[ロイロ課題] 数I 演習シート",
+                                "deadline_text": "12月19日 18:00",
+                                "submitted": True,
+                                "external_id": "legacy-alias-2",
+                            },
+                        ],
+                    }
+                ],
+            },
+        }
+        bypassed, unstructured = pre_processor.extract_items_from_raw(
+            raw_legacy, dt.date(2026, 12, 14), {"数I": "数学Ⅰ"}
+        )
+        self.assertEqual(len(bypassed), 2)
+        self.assertEqual(len(unstructured), 0)
+        self.assertEqual(bypassed[0]["subject"], "数学Ⅰ")
+        self.assertEqual(bypassed[0]["title"], "[ロイロ課題] 数学Ⅰ: 週末プリント")
+        self.assertEqual(bypassed[1]["subject"], "数学Ⅰ")
+        self.assertEqual(bypassed[1]["title"], "[ロイロ課題] 数学Ⅰ: 演習シート")
+        self.assertTrue(bypassed[1]["submitted"])
+
+        # 2. apply_period_time supports full-width dashes/hyphens, ０/９ digits, and 時限目 notation
+        for expr in ("３－４限", "3–4限", "3—4限", "３限－４限"):
+            ev = pre_processor.apply_period_time(
+                {"period": expr, "start_time": "", "end_time": ""},
+                pre_processor.DEFAULT_PERIOD_TIMES,
+            )
+            self.assertEqual((ev["start_time"], ev["end_time"]), ("10:40", "12:20"), msg=expr)
+
+        ev_jigen = pre_processor.apply_period_time(
+            {"period": "第3時限目", "start_time": "", "end_time": ""},
+            pre_processor.DEFAULT_PERIOD_TIMES,
+        )
+        self.assertEqual((ev_jigen["start_time"], ev_jigen["end_time"]), ("10:40", "11:25"))
+
+        ext_periods = {
+            **pre_processor.DEFAULT_PERIOD_TIMES,
+            "0": ("07:50", "08:35"),
+            "9": ("17:05", "17:50"),
+            "10": ("18:00", "18:45"),
+        }
+        for expr, expected in (
+            ("０限", ("07:50", "08:35")),
+            ("９限", ("17:05", "17:50")),
+            ("１０限", ("18:00", "18:45")),
+            ("０－１限", ("07:50", "09:35")),
+        ):
+            ev_ext = pre_processor.apply_period_time(
+                {"period": expr, "start_time": "", "end_time": ""}, ext_periods
+            )
+            self.assertEqual((ev_ext["start_time"], ev_ext["end_time"]), expected, msg=expr)
+
+        # Reversed range and non-contiguous list delimiters must not populate times
+        for bad_expr in ("４－３限", "3・5限", "1,3限"):
+            ev_bad = pre_processor.apply_period_time(
+                {"period": bad_expr, "start_time": "", "end_time": ""},
+                pre_processor.DEFAULT_PERIOD_TIMES,
+            )
+            self.assertEqual((ev_bad["start_time"], ev_bad["end_time"]), ("", ""), msg=bad_expr)
+
+        # Consecutive list delimiters, continuous multi-period ranges, spaced 第, and zero-padded periods
+        for expr, expected in (
+            ("3・4限", ("10:40", "12:20")),
+            ("3,4限", ("10:40", "12:20")),
+            ("3、4限", ("10:40", "12:20")),
+            ("第3限－第 4限", ("10:40", "12:20")),
+            ("3-5限", ("10:40", "14:05")),
+            ("３－５限", ("10:40", "14:05")),
+            ("03限", ("10:40", "11:25")),
+        ):
+            ev_ok = pre_processor.apply_period_time(
+                {"period": expr, "start_time": "", "end_time": ""},
+                pre_processor.DEFAULT_PERIOD_TIMES,
+            )
+            self.assertEqual((ev_ok["start_time"], ev_ok["end_time"]), expected, msg=expr)
+
+        # Pre-existing valid start_time/end_time must never be combined into an inverted interval
+        ev_late_start = pre_processor.apply_period_time(
+            {"period": "3限", "start_time": "12:00", "end_time": ""},
+            pre_processor.DEFAULT_PERIOD_TIMES,
+        )
+        self.assertEqual((ev_late_start["start_time"], ev_late_start["end_time"]), ("12:00", ""))
+        ev_early_end = pre_processor.apply_period_time(
+            {"period": "3限", "start_time": "", "end_time": "10:00"},
+            pre_processor.DEFAULT_PERIOD_TIMES,
+        )
+        self.assertEqual((ev_early_end["start_time"], ev_early_end["end_time"]), ("", "10:00"))
+        ev_valid_end = pre_processor.apply_period_time(
+            {"period": "3限", "start_time": "", "end_time": "11:30"},
+            pre_processor.DEFAULT_PERIOD_TIMES,
+        )
+        self.assertEqual((ev_valid_end["start_time"], ev_valid_end["end_time"]), ("10:40", "11:30"))
+        self.assertIsNotNone(pre_processor.TIMETABLE_TRIGGER_RE.search("第3時限目に教室変更"))
+
 
 if __name__ == "__main__":
     unittest.main()

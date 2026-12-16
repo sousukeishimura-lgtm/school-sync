@@ -60,12 +60,31 @@ if isinstance(plan, dict):
 
 state = load("last_synced_state.json")
 if isinstance(state, dict):
-    print("last_synced_state:", json.dumps({"summary_date": state.get("summary_date"), "synced_at": state.get("synced_at")}, ensure_ascii=False))
+    print("last_synced_state:", json.dumps({"run_date": state.get("run_date"), "summary_date": state.get("summary_date"), "synced_at": state.get("synced_at")}, ensure_ascii=False))
+
+pcache = load("parsed_items_cache.json")
+if isinstance(pcache, dict) and "_error" not in pcache:
+    p_entries = pcache.get("entries") if isinstance(pcache.get("entries"), dict) else {}
+    p_failures = pcache.get("failures") if isinstance(pcache.get("failures"), dict) else {}
+    print(f"parsed_cache: entries={len(p_entries)} failures={len(p_failures)}")
+elif isinstance(pcache, dict):
+    print(f"parsed_cache: error={pcache.get('_error')}")
+
+ocache = load("ocr_cache.json")
+if isinstance(ocache, dict) and "_error" not in ocache:
+    print(f"ocr_cache: entries={len(ocache)}")
+elif isinstance(ocache, dict):
+    print(f"ocr_cache: error={ocache.get('_error')}")
 PY
 
 if [ -f "$LOG_DIR/latest.log" ]; then
   echo "latest_metrics:"
-  grep -E '^METRICS:' "$LOG_DIR/latest.log" | tail -n 3 || echo "  (none)"
+  METRICS_LINES="$({ grep -E '^METRICS:' "$LOG_DIR/latest.log" || true; } | tail -n 3)"
+  if [ -n "$METRICS_LINES" ]; then
+    printf '%s\n' "$METRICS_LINES"
+  else
+    echo "  (none)"
+  fi
   echo "latest_error_lines_count: $(grep -ciE '^ERROR:' "$LOG_DIR/latest.log" || true)"
 fi
 if [ -d "$LOG_DIR" ]; then

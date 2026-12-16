@@ -138,7 +138,7 @@ function extractLoiLoMainArea(raw) {
   let bestStart = -1;
   for (const m of markers) {
     const idx = txt.indexOf(m);
-    if (idx > bestStart) bestStart = idx + m.length;
+    if (idx >= 0 && idx + m.length > bestStart) bestStart = idx + m.length;
   }
   if (bestStart > 0) {
     const after = txt.slice(bestStart);
@@ -170,7 +170,7 @@ function loadSyncWindowPastDays(configPath = path.join(BASE_DIR, 'config.json'))
 function isLoiLoDeadlineLine(line) {
   return (
     /^(?:今日|明日|明後日)(?:\s+\d{1,2}:\d{2}|\s*締切|$)/.test(line) ||
-    /^(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:\([^)]*\))?(?:\s+\d{1,2}:\d{2}|\s*締切|$)/.test(line) ||
+    /^(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:[(（][^）)]*[)）])?(?:\s+\d{1,2}:\d{2}|\s*締切|$)/.test(line) ||
     /^\d{1,2}:\d{2}(?:\s*締切)?$/.test(line)
   );
 }
@@ -224,7 +224,7 @@ function parseLoiLoRecentSubmissionBoxes(
 
   const jstNow = new Date(nowDate.getTime() + 9 * 60 * 60 * 1000);
   const todayUtcMs = Date.UTC(jstNow.getUTCFullYear(), jstNow.getUTCMonth(), jstNow.getUTCDate());
-  const headerRe = /^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\([^)]*\))?(?:\s+(\d{1,2}:\d{2}))?(?:\s*締切)?$/;
+  const headerRe = /^(\d{4})年(\d{1,2})月(\d{1,2})日(?:[(（][^）)]*[)）])?(?:\s+(\d{1,2}:\d{2}))?(?:\s*締切)?$/;
   const seenTitles = new Set(active.map((b) => b.title));
   const closed = [];
 
@@ -291,35 +291,49 @@ function parseLoiLoRecentSubmissionBoxes(
   return [...active, ...closed];
 }
 
+function isValidUtcYmd(y, month, day) {
+  if (!Number.isInteger(y) || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(y, month - 1, day));
+  return d.getUTCFullYear() === y && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
 function isRecentTimelineEntry(dateLine, nowDate = new Date(), lookbackDays = 10) {
-  const m = String(dateLine || '').match(/(\d{1,2})月(\d{1,2})日/);
+  const m = String(dateLine || '').match(/(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日/);
   if (!m) return false;
-  const month = Number(m[1]);
-  const day = Number(m[2]);
+  const explicitYear = m[1] !== undefined ? Number(m[1]) : null;
+  const month = Number(m[2]);
+  const day = Number(m[3]);
   const jstNow = new Date(nowDate.getTime() + 9 * 60 * 60 * 1000);
   const year = jstNow.getUTCFullYear();
-  for (const y of [year, year - 1, year + 1]) {
+  const years = explicitYear !== null ? [explicitYear] : [year, year - 1, year + 1];
+  const todayUtc = Date.UTC(jstNow.getUTCFullYear(), jstNow.getUTCMonth(), jstNow.getUTCDate());
+  for (const y of years) {
+    if (!isValidUtcYmd(y, month, day)) continue;
     const cand = Date.UTC(y, month - 1, day);
-    const diffDays =
-      (Date.UTC(jstNow.getUTCFullYear(), jstNow.getUTCMonth(), jstNow.getUTCDate()) - cand) /
-      86400000;
+    const diffDays = (todayUtc - cand) / 86400000;
     if (diffDays >= -1 && diffDays <= lookbackDays) return true;
   }
   return false;
 }
 
 function parseTimelineDateMs(dateLine, nowDate = new Date()) {
-  const m = String(dateLine || '').match(/(\d{1,2})月(\d{1,2})日(?:\([^)]*\))?(?:\s*(\d{1,2}):(\d{2}))?/);
+  const m = String(dateLine || '').match(
+    /(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日(?:[(（][^）)]*[)）])?(?:\s*(\d{1,2}):(\d{2}))?/
+  );
   if (!m) return 0;
-  const month = Number(m[1]);
-  const day = Number(m[2]);
-  const hour = m[3] !== undefined ? Number(m[3]) : 0;
-  const minute = m[4] !== undefined ? Number(m[4]) : 0;
+  const explicitYear = m[1] !== undefined ? Number(m[1]) : null;
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = m[4] !== undefined ? Number(m[4]) : 0;
+  const minute = m[5] !== undefined ? Number(m[5]) : 0;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return 0;
   const jstNow = new Date(nowDate.getTime() + 9 * 60 * 60 * 1000);
   const year = jstNow.getUTCFullYear();
+  const years = explicitYear !== null ? [explicitYear] : [year, year - 1, year + 1];
   let bestMs = 0;
   let bestAbsDiff = Infinity;
-  for (const y of [year, year - 1, year + 1]) {
+  for (const y of years) {
+    if (!isValidUtcYmd(y, month, day)) continue;
     const candMs = Date.UTC(y, month - 1, day, hour, minute) - 9 * 60 * 60 * 1000;
     const absDiff = Math.abs(nowDate.getTime() - candMs);
     if (absDiff < bestAbsDiff) {
@@ -344,17 +358,17 @@ function maskOcrPii(text) {
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[EMAIL]')
     .replace(/\+81[\s‐‑‒–—−-]?\d{1,4}[\s‐‑‒–—−-]?\d{1,4}[\s‐‑‒–—−-]?\d{3,4}/g, '[TEL]')
     .replace(/(?<![0-9])0\d{1,4}[‐‑‒–—−-]\d{1,4}[‐‑‒–—−-]\d{3,4}(?![0-9])/g, '[TEL]')
-    .replace(/(?<![0-9])0[789]0\d{8}(?![0-9])/g, '[TEL]')
+    .replace(/(?<![0-9])0[5789]0\d{8}(?![0-9])/g, '[TEL]')
     .replace(/(?<![0-9])0\d{1,4}[ \u3000]\d{1,4}[ \u3000]\d{3,4}(?![0-9])/g, '[TEL]');
 }
 
 function escapeOcrBoundaryTags(text) {
   if (!text) return '';
   return String(text)
-    .replace(/<\s*(\/?)\s*ocr_text(?:\s[^>]*)?>/gi, (_m, slash) =>
+    .replace(/<\s*(\/?)\s*ocr_text(?:[\s/][^>]*)?>/gi, (_m, slash) =>
       slash ? '&lt;/ocr_text&gt;' : '&lt;ocr_text&gt;'
     )
-    .replace(/<\s*(\/?)\s*card_text(?:\s[^>]*)?>/gi, (_m, slash) =>
+    .replace(/<\s*(\/?)\s*card_text(?:[\s/][^>]*)?>/gi, (_m, slash) =>
       slash ? '&lt;/card_text&gt;' : '&lt;card_text&gt;'
     );
 }
@@ -400,7 +414,7 @@ function parseZipEntriesInMemory(buf) {
   let eocd = -1;
   const minPos = Math.max(0, buf.length - 65557);
   for (let i = buf.length - 22; i >= minPos; i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) {
+    if (buf.readUInt32LE(i) === 0x06054b50 && buf.readUInt16LE(i + 20) === buf.length - (i + 22)) {
       eocd = i;
       break;
     }
@@ -809,21 +823,29 @@ async function fetchImageBufferWithRetry(requestCtx, url, { timeoutMs = 10000, r
   return null;
 }
 
-async function fetchImageBufferInPage(
+async function _fetchBufferInPageCore(
   page,
   url,
-  { timeoutMs = 10000, retries = 1, maxBytes = OCR_MAX_IMAGE_BYTES, stats } = {}
+  {
+    credentials = 'include',
+    timeoutMs = 10000,
+    retries = 1,
+    maxBytes = OCR_MAX_IMAGE_BYTES,
+    stats = null,
+    returnOversizedSentinel = false,
+    throwOnError = true,
+  } = {}
 ) {
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const res = await page.evaluate(
-        async ({ targetUrl, timeout, limitBytes }) => {
+        async ({ targetUrl, credMode, timeout, limitBytes }) => {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), timeout);
           try {
             const resp = await fetch(targetUrl, {
-              credentials: 'include',
+              credentials: credMode,
               signal: controller.signal,
             });
             if (!resp.ok) {
@@ -851,7 +873,10 @@ async function fetchImageBufferInPage(
               }
               const merged = new Uint8Array(total);
               let off = 0;
-              for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+              for (const c of chunks) {
+                merged.set(c, off);
+                off += c.byteLength;
+              }
               ab = merged.buffer;
             } else {
               ab = await resp.arrayBuffer();
@@ -873,12 +898,11 @@ async function fetchImageBufferInPage(
             clearTimeout(timer);
           }
         },
-        { targetUrl: url, timeout: timeoutMs, limitBytes: maxBytes }
+        { targetUrl: url, credMode: credentials, timeout: timeoutMs, limitBytes: maxBytes }
       );
 
       if (res && res.oversized) {
-        // Lightweight sentinel without allocating a multi-MB dummy Buffer.
-        return OVERSIZED_SENTINEL;
+        return returnOversizedSentinel ? OVERSIZED_SENTINEL : null;
       }
       if (res && res.ok && res.base64) {
         return Buffer.from(res.base64, 'base64');
@@ -904,10 +928,26 @@ async function fetchImageBufferInPage(
       }
     }
   }
-  if (lastErr) {
+  if (lastErr && throwOnError) {
     throw lastErr;
   }
   return null;
+}
+
+async function fetchImageBufferInPage(
+  page,
+  url,
+  { timeoutMs = 10000, retries = 1, maxBytes = OCR_MAX_IMAGE_BYTES, stats } = {}
+) {
+  return _fetchBufferInPageCore(page, url, {
+    credentials: 'include',
+    timeoutMs,
+    retries,
+    maxBytes,
+    stats,
+    returnOversizedSentinel: true,
+    throwOnError: true,
+  });
 }
 
 async function collectOcrCandidateBuffer({
@@ -956,78 +996,15 @@ async function fetchBufferInPageOmitCredentials(
   url,
   { timeoutMs = 10000, retries = 1, maxBytes = OCR_MAX_IMAGE_BYTES } = {}
 ) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const res = await page.evaluate(
-        async ({ targetUrl, timeout, limitBytes }) => {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), timeout);
-          try {
-            const resp = await fetch(targetUrl, {
-              credentials: 'omit',
-              signal: controller.signal,
-            });
-            if (!resp.ok) return { ok: false, status: resp.status };
-            const clen = Number(resp.headers.get('content-length') || 0);
-            if (clen > limitBytes) {
-              if (resp.body) resp.body.cancel().catch(() => {});
-              return { ok: false, status: 200, oversized: true, byteLength: clen };
-            }
-            let ab;
-            if (resp.body && resp.body.getReader) {
-              const reader = resp.body.getReader();
-              const chunks = [];
-              let total = 0;
-              for (;;) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                total += value.byteLength;
-                if (total > limitBytes) {
-                  await reader.cancel().catch(() => {});
-                  return { ok: false, status: 200, oversized: true, byteLength: total };
-                }
-                chunks.push(value);
-              }
-              const merged = new Uint8Array(total);
-              let off = 0;
-              for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
-              ab = merged.buffer;
-            } else {
-              ab = await resp.arrayBuffer();
-            }
-            if (ab.byteLength === 0 || ab.byteLength > limitBytes) {
-              return { ok: false, status: resp.status, sizeSkip: true };
-            }
-            const bytes = new Uint8Array(ab);
-            let binary = '';
-            const chunkSize = 0x8000;
-            for (let i = 0; i < bytes.length; i += chunkSize) {
-              binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-            }
-            return { ok: true, status: resp.status, base64: btoa(binary) };
-          } finally {
-            clearTimeout(timer);
-          }
-        },
-        { targetUrl: url, timeout: timeoutMs, limitBytes: maxBytes }
-      );
-      if (res && res.ok && res.base64) {
-        return Buffer.from(res.base64, 'base64');
-      }
-      if (attempt < retries && res && res.status >= 500) {
-        await sleep(300);
-        continue;
-      }
-      return null;
-    } catch {
-      if (attempt < retries) {
-        await sleep(300);
-        continue;
-      }
-      return null;
-    }
-  }
-  return null;
+  return _fetchBufferInPageCore(page, url, {
+    credentials: 'omit',
+    timeoutMs,
+    retries,
+    maxBytes,
+    stats: null,
+    returnOversizedSentinel: false,
+    throwOnError: false,
+  });
 }
 
 async function processPendingOcrJobs({
@@ -1402,7 +1379,7 @@ async function navigateSettled(page, url, waitMs = 2200, retryDelayMs = 1000) {
 }
 
 function saveStorageStateSecure(context) {
-  const tmpPath = `${STORAGE_STATE_FILE}.tmp-${process.pid}`;
+  const tmpPath = `${STORAGE_STATE_FILE}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   return context
     .storageState({ path: tmpPath })
     .then(() => {
@@ -1416,11 +1393,16 @@ function saveStorageStateSecure(context) {
 }
 
 function writeFileSecure(filePath, content) {
-  const tmpPath = `${filePath}.tmp-${process.pid}`;
-  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-  fs.chmodSync(tmpPath, 0o600);
-  fs.renameSync(tmpPath, filePath);
-  fs.chmodSync(filePath, 0o600);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, filePath);
+    fs.chmodSync(filePath, 0o600);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
 }
 
 // ============================================================
@@ -1792,7 +1774,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
     try {
       if (loiloAuthToken) return;
       const u = req.url();
-      if (/n\.loilo\.tv\/api\//.test(u) && /auth_token=/.test(u)) {
+      if (urlHost(u) === 'n.loilo.tv' && /\/api\//.test(u) && /auth_token=/.test(u)) {
         const tok = new URL(u).searchParams.get('auth_token');
         if (tok) loiloAuthToken = tok;
       }
@@ -1815,69 +1797,10 @@ async function fetchLoilo(page, context, creds, options = {}) {
       // ignore non-JSON or transient capture errors
     }
   };
-  page.on('request', onLoiloApiRequest);
-  page.on('response', onLoiloApiResponse);
 
-  const auth = await loginLoiloIfNeeded(page, context, creds, {
-    interactiveLogin: Boolean(options.interactiveLogin),
-  });
-  result.final_url = auth.url || page.url();
-  result.title = await page.title().catch(() => '');
-
-  if (!auth.loggedIn) {
-    result.status = 'auth_required';
-    result.detail = `Redirected to ${result.final_url} (HEADLESS=false node fetch_school.js --login-loilo で再ログイン可能)`;
-    return result;
-  }
-  result.logged_in = true;
-
-  if (options.smokeOnly || options.interactiveLogin) {
-    result.detail = options.interactiveLogin ? 'Loilo login state saved' : 'Smoke check OK';
-    return result;
-  }
-
-  const courseList = await page.evaluate(
-    async ({ courseSel, nameSel, profileSel }) => {
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-      for (let i = 0; i < 15; i++) {
-        if (document.querySelectorAll(courseSel).length > 0) break;
-        await wait(300);
-      }
-      const profileBtn = document.querySelector(profileSel);
-      const studentName = profileBtn ? profileBtn.innerText.trim() : '';
-      const items = Array.from(document.querySelectorAll(courseSel)).map((el, idx) => ({
-        index: idx,
-        name: (el.querySelector(nameSel)?.innerText || el.innerText.split('\n')[0] || '').trim(),
-        badge: el.innerText.trim().replace(/\s+/g, ' '),
-      }));
-      return { studentName, items };
-    },
-    {
-      courseSel: SELECTORS.LOILO.COURSE_ITEM,
-      nameSel: SELECTORS.LOILO.COURSE_NAME,
-      profileSel: SELECTORS.LOILO.USER_PROFILE,
-    }
-  );
-
-  result.student_name = courseList.studentName || '';
-  const total = (courseList.items || []).length;
-  if (total === 0) {
-    const curAuth = await inspectAuthPage(page).catch(() => ({ url: page.url(), inputs: [], hasCaptcha: false, has2fa: false }));
-    if (isLoiLoLoginUrl(curAuth.url) || curAuth.inputs.some((i) => i.type === 'password')) {
-      result.status = 'auth_required';
-      result.logged_in = false;
-      result.final_url = curAuth.url;
-      result.detail = `Login screen detected (${curAuth.url}) (HEADLESS=false node fetch_school.js --login-loilo で再ログイン可能)`;
-      return result;
-    }
-    result.status = 'error';
-    result.detail = '0科目しか取得できませんでした（UI読み込み未完了または画面変更の可能性）';
-    return result;
-  }
-
-  const ocrCache = OCR_ENABLED ? loadOcrCache(OCR_CACHE_FILE) : {};
+  let ocrCache = {};
   let ocrCacheMutated = false;
-  const ocrRecognizer = OCR_ENABLED ? createLocalOcrRecognizer() : null;
+  let ocrRecognizer = null;
   const pendingOcrJobs = [];
   const ocrMemoryBudget = { usedBytes: 0 };
   let ocrOrderCounter = 0;
@@ -1885,6 +1808,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
   // ブラウザ実通信からサムネイル画像バイナリをメモリ上へ直接捕捉（追加ネットワーク通信・aborted回避）
   const courseResponseBuffers = new Map();
   let courseResponseBytes = 0;
+  let imageListenerAttached = false;
   const onImageResponse = async (res) => {
     if (!OCR_ENABLED) return;
     try {
@@ -1907,11 +1831,74 @@ async function fetchLoilo(page, context, creds, options = {}) {
       // 応答捕捉失敗時はページ内 fetch フォールバックに任せる
     }
   };
-  if (OCR_ENABLED) {
-    page.on('response', onImageResponse);
-  }
+
+  page.on('request', onLoiloApiRequest);
+  page.on('response', onLoiloApiResponse);
 
   try {
+    const auth = await loginLoiloIfNeeded(page, context, creds, {
+      interactiveLogin: Boolean(options.interactiveLogin),
+    });
+    result.final_url = auth.url || page.url();
+    result.title = await page.title().catch(() => '');
+
+    if (!auth.loggedIn) {
+      result.status = 'auth_required';
+      result.detail = `Redirected to ${result.final_url} (HEADLESS=false node fetch_school.js --login-loilo で再ログイン可能)`;
+      return result;
+    }
+    result.logged_in = true;
+
+    if (options.smokeOnly || options.interactiveLogin) {
+      result.detail = options.interactiveLogin ? 'Loilo login state saved' : 'Smoke check OK';
+      return result;
+    }
+
+    const courseList = await page.evaluate(
+      async ({ courseSel, nameSel, profileSel }) => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        for (let i = 0; i < 15; i++) {
+          if (document.querySelectorAll(courseSel).length > 0) break;
+          await wait(300);
+        }
+        const profileBtn = document.querySelector(profileSel);
+        const studentName = profileBtn ? profileBtn.innerText.trim() : '';
+        const items = Array.from(document.querySelectorAll(courseSel)).map((el, idx) => ({
+          index: idx,
+          name: (el.querySelector(nameSel)?.innerText || el.innerText.split('\n')[0] || '').trim(),
+          badge: el.innerText.trim().replace(/\s+/g, ' '),
+        }));
+        return { studentName, items };
+      },
+      {
+        courseSel: SELECTORS.LOILO.COURSE_ITEM,
+        nameSel: SELECTORS.LOILO.COURSE_NAME,
+        profileSel: SELECTORS.LOILO.USER_PROFILE,
+      }
+    );
+
+    result.student_name = courseList.studentName || '';
+    const total = (courseList.items || []).length;
+    if (total === 0) {
+      const curAuth = await inspectAuthPage(page).catch(() => ({ url: page.url(), inputs: [], hasCaptcha: false, has2fa: false }));
+      if (isLoiLoLoginUrl(curAuth.url) || curAuth.inputs.some((i) => i.type === 'password')) {
+        result.status = 'auth_required';
+        result.logged_in = false;
+        result.final_url = curAuth.url;
+        result.detail = `Login screen detected (${curAuth.url}) (HEADLESS=false node fetch_school.js --login-loilo で再ログイン可能)`;
+        return result;
+      }
+      result.status = 'error';
+      result.detail = '0科目しか取得できませんでした（UI読み込み未完了または画面変更の可能性）';
+      return result;
+    }
+
+    ocrCache = OCR_ENABLED ? loadOcrCache(OCR_CACHE_FILE) : {};
+    ocrRecognizer = OCR_ENABLED ? createLocalOcrRecognizer() : null;
+    if (OCR_ENABLED) {
+      page.on('response', onImageResponse);
+      imageListenerAttached = true;
+    }
     for (let i = 0; i < total; i++) {
       courseResponseBuffers.clear();
       courseResponseBytes = 0;
@@ -2059,11 +2046,19 @@ async function fetchLoilo(page, context, creds, options = {}) {
 
       const courseTlIndex = result.recent_timeline.length;
       if (recentCards.length > 0) {
+        const jstNowForApi = new Date(Date.now() + 9 * 60 * 60 * 1000);
+        const todayJstUtc = Date.UTC(
+          jstNowForApi.getUTCFullYear(),
+          jstNowForApi.getUTCMonth(),
+          jstNowForApi.getUTCDate()
+        );
         const apiEntries = (courseTimelineEntriesMap.get(String(courseData.courseId || '')) || []).filter(
           (e) => {
             const ms = Date.parse(e && e.timestamp ? e.timestamp : '');
             if (!Number.isFinite(ms)) return false;
-            const diffDays = (Date.now() - ms) / 86400000;
+            const eJst = new Date(ms + 9 * 60 * 60 * 1000);
+            const eUtc = Date.UTC(eJst.getUTCFullYear(), eJst.getUTCMonth(), eJst.getUTCDate());
+            const diffDays = (todayJstUtc - eUtc) / 86400000;
             return diffDays >= -1 && diffDays <= 10;
           }
         );
@@ -2219,7 +2214,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
     if (typeof page.off === 'function') {
       page.off('request', onLoiloApiRequest);
       page.off('response', onLoiloApiResponse);
-      if (OCR_ENABLED) {
+      if (imageListenerAttached) {
         page.off('response', onImageResponse);
       }
     }
@@ -2350,7 +2345,10 @@ function sanitizeBrowserEnv(env = process.env) {
     delete cleaned[key];
   }
   for (const key of Object.keys(cleaned)) {
-    if (/(_PASS|_PASSWORD|_ID|_TOKEN|_SECRET|API_KEY)$/i.test(key) && /CLASSI|LOILO/i.test(key)) {
+    if (
+      (/(_PASS|_PASSWORD|_ID|_TOKEN|_SECRET|API_KEY)$/i.test(key) && /CLASSI|LOILO/i.test(key)) ||
+      /(_PASS|_PASSWORD|_TOKEN|_SECRET|API_KEY|PRIVATE_KEY|ACCESS_KEY)$/i.test(key)
+    ) {
       delete cleaned[key];
     }
   }
@@ -2404,7 +2402,7 @@ function sanitizeStatusMessage(msg) {
 function startLocalProxyRelay(upstreamProxy) {
   const upstreamUrl = new URL(upstreamProxy.server);
   const upstreamIsTls = upstreamUrl.protocol === 'https:';
-  const upstreamHost = upstreamUrl.hostname;
+  const upstreamHost = upstreamUrl.hostname.replace(/^\[|\]$/g, '');
   const upstreamPort = Number(upstreamUrl.port) || (upstreamIsTls ? 443 : 80);
   const hasAuth =
     upstreamProxy.username !== undefined || upstreamProxy.password !== undefined;
@@ -2422,7 +2420,11 @@ function startLocalProxyRelay(upstreamProxy) {
   const connectUpstreamSocket = () =>
     trackSocket(
       upstreamIsTls
-        ? tls.connect({ host: upstreamHost, port: upstreamPort, servername: upstreamHost })
+        ? tls.connect({
+            host: upstreamHost,
+            port: upstreamPort,
+            ...(net.isIP(upstreamHost) ? {} : { servername: upstreamHost }),
+          })
         : net.connect({ host: upstreamHost, port: upstreamPort })
     );
 
@@ -2439,8 +2441,13 @@ function startLocalProxyRelay(upstreamProxy) {
         method: clientReq.method,
         path: clientReq.url,
         headers,
+        ...(upstreamIsTls ? { servername: net.isIP(upstreamHost) ? '' : upstreamHost } : {}),
       },
       (upstreamRes) => {
+        if (clientRes.destroyed || clientRes.writableEnded) {
+          upstreamRes.resume();
+          return;
+        }
         const statusCode = upstreamRes.statusCode || 502;
         if (statusCode === 403 || statusCode === 407 || statusCode >= 500) {
           console.error(
@@ -2448,6 +2455,9 @@ function startLocalProxyRelay(upstreamProxy) {
           );
         }
         clientRes.writeHead(statusCode, upstreamRes.headers);
+        upstreamRes.on('error', () => {
+          if (!clientRes.destroyed) clientRes.destroy();
+        });
         upstreamRes.pipe(clientRes);
       }
     );
@@ -2460,6 +2470,8 @@ function startLocalProxyRelay(upstreamProxy) {
       }
     };
     clientReq.on('aborted', abortUpstream);
+    clientReq.on('error', abortUpstream);
+    clientRes.on('error', abortUpstream);
     clientRes.on('close', () => {
       if (!clientRes.writableEnded) {
         abortUpstream();
@@ -2554,6 +2566,10 @@ function startLocalProxyRelay(upstreamProxy) {
     });
 
     const onData = (chunk) => {
+      if (settled || clientSocket.destroyed) {
+        upstreamSocket.removeListener('data', onData);
+        return;
+      }
       responseBuf = Buffer.concat([responseBuf, chunk]);
       const headerEnd = responseBuf.indexOf('\r\n\r\n');
       if (headerEnd === -1) {
@@ -2592,8 +2608,13 @@ function startLocalProxyRelay(upstreamProxy) {
   });
 
   return new Promise((resolve, reject) => {
-    server.once('error', reject);
+    const onStartupError = (err) => reject(err);
+    server.once('error', onStartupError);
     server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', onStartupError);
+      server.on('error', (err) => {
+        console.error(`WARN: [proxy-relay] server error: ${err && err.code ? err.code : 'SERVER_ERROR'}`);
+      });
       const addr = server.address();
       resolve({
         serverUrl: `http://127.0.0.1:${addr.port}`,
@@ -2683,6 +2704,17 @@ async function launchBrowser() {
   }
 }
 
+function computeContentHash(classi, loilo) {
+  const { ocr_stats: _ignoredOcrStats, ...loiloForHash } = loilo || {};
+  const stableHashInput = JSON.stringify({ classi, loilo: loiloForHash })
+    .replace(/見ました(?:\\n|\s)*既読(?:(?:\\n|\s)*\d+){0,2}/g, '見ました\\n既読')
+    .replace(/既読(?:\\n|\s)*\d+(?:\\n|\s)*人?/g, '既読')
+    .replace(/未読[:：]?(?:\\n|\s)*\d+(?:\\n|\s)*件?/g, '未読')
+    .replace(/\d+(?:\\n|\s)*件のコメント/g, 'コメント')
+    .replace(/閲覧数(?:\\n|\s)*\d+/g, '閲覧数');
+  return crypto.createHash('sha256').update(stableHashInput).digest('hex').slice(0, 16);
+}
+
 // ============================================================
 // エントリーポイント
 // ============================================================
@@ -2753,9 +2785,26 @@ async function main() {
       return;
     }
 
-    const classi = await fetchClassi(page, creds, SMOKE_ONLY);
-    if (classi.logged_in) {
-      await saveStorageStateSecure(context);
+    let classi;
+    let classiFatalErr = null;
+    try {
+      classi = await fetchClassi(page, creds, SMOKE_ONLY);
+      if (classi.logged_in) {
+        await saveStorageStateSecure(context);
+      }
+    } catch (classiErr) {
+      classiFatalErr = classiErr;
+      const errMsg = String(classiErr && classiErr.message ? classiErr.message : classiErr);
+      console.error(`WARN: fetchClassi failed; continuing to Loilo (${errMsg})`);
+      classi = {
+        status: 'error',
+        detail: `Navigation/fetch error: ${errMsg}`,
+        final_url: page.url(),
+        title: '',
+        logged_in: false,
+        sections: {},
+        group_posts: [],
+      };
     }
 
     // Classi 巡回後の SPA 残留処理・アンロード停滞を防ぐため、ロイロ取得は新規タブで実行する
@@ -2764,11 +2813,13 @@ async function main() {
     loiloPage.setDefaultTimeout(30000);
 
     let loilo;
+    let loiloFatalErr = null;
     try {
       loilo = await fetchLoilo(loiloPage, context, creds, { smokeOnly: SMOKE_ONLY });
     } catch (loiloErr) {
+      loiloFatalErr = loiloErr;
       const errMsg = String(loiloErr && loiloErr.message ? loiloErr.message : loiloErr);
-      console.error(`WARN: fetchLoilo failed after Classi succeeded (${errMsg})`);
+      console.error(`WARN: fetchLoilo failed (${errMsg})`);
       loilo = {
         status: 'error',
         detail: `Navigation/fetch error: ${errMsg}`,
@@ -2780,6 +2831,10 @@ async function main() {
         active_submissions: [],
         recent_timeline: [],
       };
+    }
+
+    if (classiFatalErr && loiloFatalErr) {
+      throw classiFatalErr;
     }
 
     if (SMOKE_ONLY) {
@@ -2796,11 +2851,7 @@ async function main() {
       return;
     }
 
-    const { ocr_stats: _ignoredOcrStats, ...loiloForHash } = loilo || {};
-    const stableHashInput = JSON.stringify({ classi, loilo: loiloForHash })
-      .replace(/見ました\\n既読\\n\d+\\n\d+/g, '見ました\\n既読')
-      .replace(/未読：\d+件/g, '未読');
-    const contentHash = crypto.createHash('sha256').update(stableHashInput).digest('hex').slice(0, 16);
+    const contentHash = computeContentHash(classi, loilo);
 
     const payload = {
       scraped_at: nowJstIso(),
@@ -2892,4 +2943,6 @@ module.exports = {
   isLoiloHost,
   shouldIgnoreHttpsErrors,
   startLocalProxyRelay,
+  computeContentHash,
+  fetchLoilo,
 };

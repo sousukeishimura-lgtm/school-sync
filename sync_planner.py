@@ -43,6 +43,7 @@ KNOWN_TAG_RE = re.compile(
 )
 NOTICE_TAG_RE = re.compile(r"(?:\[告知(?:[・\-\s][^\]]+)?\]|【告知(?:[・\-\s][^】]+)?】)")
 OVERDUE_TAG_RE = re.compile(r"(?:\[遅れ(?:[・\-\s][^\]]+)?\]|【遅れ(?:[・\-\s][^】]+)?】)")
+DUE_SUFFIX_RE = re.compile(r"\s*[（(]\d{4}-\d{2}-\d{2}締切[）)]\s*$")
 FUZZY_NOISE_RE = re.compile(r"[\s\-_/・、。,.!！?？:：;；()（）「」『』【】\[\]の]+")
 HEX_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
 AUTH_ERROR_RE = re.compile(
@@ -231,7 +232,8 @@ def _strip_title_prefix_tags(title: Optional[str]) -> str:
         if stripped == text:
             break
         text = stripped.strip()
-    return KNOWN_TAG_RE.sub("", text).strip()
+    text = KNOWN_TAG_RE.sub("", text).strip()
+    return DUE_SUFFIX_RE.sub("", text).strip()
 
 
 def _source_family(source: Optional[str]) -> str:
@@ -527,7 +529,7 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
     for ev in existing_events:
         if not isinstance(ev, dict):
             continue
-        if ev.get("eventType") == "birthday":
+        if ev.get("eventType") == "birthday" or ev.get("status") == "cancelled":
             continue
         sync_id, sync_hash = extract_sync_meta(ev.get("description"))
         if not sync_id:
@@ -703,6 +705,7 @@ def _find_fuzzy_desired_match_index(
     cand_time = _extract_start_hhmm_jst(ev_obj.get("start"), cand_all_day)
     cand_numbers = re.findall(r"\d+", cand_norm)
     cand_ext = ev_obj.get("external_id") or ""
+    cand_due = _extract_due_suffix(cand_summary) if desired_kind == "assignment-overdue" else ""
 
     best_idx: Optional[int] = None
     best_score = 0.0
@@ -717,6 +720,10 @@ def _find_fuzzy_desired_match_index(
         if cand_ext and d_ext and cand_ext != d_ext:
             continue
         d_summary = d.get("summary") or ""
+        if cand_due:
+            d_due = _extract_due_suffix(d_summary)
+            if d_due and cand_due != d_due:
+                continue
         if bool(NOTICE_TAG_RE.search(_norm_text(d_summary))) != cand_is_notice_tag:
             continue
         if bool(OVERDUE_TAG_RE.search(_norm_text(d_summary))) != cand_is_overdue_tag:
@@ -741,10 +748,146 @@ def _find_fuzzy_desired_match_index(
     return best_idx
 
 
+def _is_compatible_url_match(
+    cur_ex: Dict[str, Any],
+    desired_ev: Dict[str, Any],
+    threshold: float,
+) -> bool:
+    """Guard container-URL sync_ids (url-*) from hijacking a different item from the same post."""
+    desired_kind = desired_ev.get("kind")
+    if desired_kind == "event":
+        cand_time = _extract_start_hhmm_jst(desired_ev.get("start"), bool(desired_ev.get("all_day")))
+        ex_time = (
+            cur_ex["start_hhmm"]
+            if "start_hhmm" in cur_ex
+            else _extract_start_hhmm_jst(cur_ex.get("start"), bool(cur_ex.get("all_day")))
+        )
+        if cand_time is not None and ex_time is not None and cand_time != ex_time:
+            return False
+    cand_summary = desired_ev.get("summary") or ""
+    ex_summary = cur_ex.get("summary") or ""
+    cand_norm, cand_subj, cand_body = _split_subject_and_body_for_fuzzy(cand_summary)
+    ex_norm, ex_subj, ex_body = cur_ex.get("fuzzy_parts") or _split_subject_and_body_for_fuzzy(ex_summary)
+    if not cand_norm or not ex_norm:
+        return True
+    if cand_norm == ex_norm:
+        return True
+    cand_numbers = re.findall(r"\d+", cand_norm)
+    ex_numbers = cur_ex["numbers"] if "numbers" in cur_ex else re.findall(r"\d+", ex_norm)
+    if cand_numbers != ex_numbers:
+        return False
+    if desired_kind == "assignment-overdue":
+        max_day_delta = 14
+    elif desired_kind in ("assignment", "assignment-notice"):
+        max_day_delta = 1
+    else:
+        max_day_delta = 0
+    cand_date = _parse_date(desired_ev.get("target_date"))
+    ex_date = cur_ex["parsed_date"] if "parsed_date" in cur_ex else _parse_date(cur_ex.get("date"))
+    if cand_date and ex_date and abs((ex_date - cand_date).days) > max_day_delta:
+        return False
+    if cand_subj and ex_subj and cand_subj != ex_subj:
+        return False
+    score = _fuzzy_pair_score(cand_norm, ex_norm)
+    if (bool(cand_subj) != bool(ex_subj)) or (cand_subj and ex_subj and cand_subj == ex_subj):
+        score = max(score, _fuzzy_pair_score(cand_body, ex_body))
+    return score >= threshold
+
+
+def _extract_due_suffix(summary: Optional[str]) -> str:
+    m = DUE_SUFFIX_RE.search(_norm_text(summary))
+    return m.group(0).strip() if m else ""
+
+
+def _is_exact_slot_match(cur_ex: Dict[str, Any], ev_obj: Dict[str, Any]) -> bool:
+    """Return True when cur_ex occupies the same calendar slot (date/all-day/start-time/due-tag) as ev_obj."""
+    kind = ev_obj.get("kind")
+    if kind == "event":
+        cand_all_day = bool(ev_obj.get("all_day"))
+        ex_all_day = bool(cur_ex.get("all_day"))
+        if cand_all_day != ex_all_day:
+            return False
+        cand_date = ev_obj.get("target_date")
+        ex_date = cur_ex.get("date")
+        if cand_date and ex_date and cand_date != ex_date:
+            return False
+        if not cand_all_day:
+            cand_time = _extract_start_hhmm_jst(ev_obj.get("start"), False)
+            ex_time = (
+                cur_ex["start_hhmm"]
+                if "start_hhmm" in cur_ex
+                else _extract_start_hhmm_jst(cur_ex.get("start"), False)
+            )
+            if cand_time is not None and ex_time is not None and cand_time != ex_time:
+                return False
+        return True
+    if kind in ("assignment", "assignment-notice"):
+        cand_date = ev_obj.get("target_date")
+        ex_date = cur_ex.get("date")
+        return bool(cand_date and ex_date and cand_date == ex_date)
+    if kind == "assignment-overdue":
+        cand_due = _extract_due_suffix(ev_obj.get("summary"))
+        ex_due = _extract_due_suffix(cur_ex.get("summary"))
+        if cand_due and ex_due:
+            return cand_due == ex_due
+        return True
+    return True
+
+
+def _select_best_existing_candidate(
+    candidates: List[str],
+    ev_obj: Dict[str, Any],
+    existing_index: Dict[str, Dict[str, Any]],
+    claimed_sync_ids: set[str],
+    fuzzy_threshold: float,
+) -> Optional[str]:
+    """Pick the best unclaimed compatible existing sync_id among candidates: exact slot match first."""
+    seen: set[str] = set()
+    uniq: List[str] = []
+    for sid in candidates:
+        if sid and sid not in seen and sid not in claimed_sync_ids:
+            seen.add(sid)
+            uniq.append(sid)
+    for sid in uniq:
+        ex = existing_index.get(sid)
+        if (
+            ex is not None
+            and _is_compatible_existing_match(ex, ev_obj, sid, fuzzy_threshold)
+            and _is_exact_slot_match(ex, ev_obj)
+        ):
+            return sid
+    for sid in uniq:
+        ex = existing_index.get(sid)
+        if ex is not None and _is_compatible_existing_match(ex, ev_obj, sid, fuzzy_threshold):
+            return sid
+    return None
+
+
+def _is_compatible_existing_match(
+    cur_ex: Dict[str, Any],
+    ev_obj: Dict[str, Any],
+    sid: str,
+    fuzzy_threshold: float,
+) -> bool:
+    if ":url-" in sid and not _is_compatible_url_match(cur_ex, ev_obj, fuzzy_threshold):
+        return False
+    if ev_obj["kind"] == "event":
+        cand_time = _extract_start_hhmm_jst(ev_obj.get("start"), bool(ev_obj.get("all_day")))
+        ex_time = (
+            cur_ex["start_hhmm"]
+            if "start_hhmm" in cur_ex
+            else _extract_start_hhmm_jst(cur_ex.get("start"), bool(cur_ex.get("all_day")))
+        )
+        if cand_time is not None and ex_time is not None and cand_time != ex_time:
+            return False
+    return True
+
+
 def _claim_desired_event(
     *,
     ev_obj: Dict[str, Any],
     fallback_sync_id: str,
+    secondary_fallback_sync_id: Optional[str] = None,
     signature: Tuple[str, ...],
     existing_index: Dict[str, Dict[str, Any]],
     claimed_sync_ids: set[str],
@@ -787,6 +930,66 @@ def _claim_desired_event(
         claimed_sync_ids.add(ev_obj["sync_id"])
         desired[dup_desired_idx] = ev_obj
         return True
+    cur_exact = existing_index.get(ev_obj["sync_id"])
+    if cur_exact is not None and not ext_id:
+        is_compat = _is_compatible_existing_match(cur_exact, ev_obj, ev_obj["sync_id"], fuzzy_threshold)
+        alt_candidates = [
+            cand_sid
+            for cand_sid in (fallback_sync_id, secondary_fallback_sync_id)
+            if cand_sid and cand_sid != ev_obj["sync_id"]
+        ]
+        if not is_compat:
+            rebound_sid = _select_best_existing_candidate(
+                alt_candidates, ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold
+            )
+            if rebound_sid is None:
+                for cand_sid in alt_candidates:
+                    if cand_sid not in claimed_sync_ids and cand_sid not in existing_index:
+                        rebound_sid = cand_sid
+                        break
+            if rebound_sid is not None:
+                ev_obj = _rebind_sync_id(ev_obj, rebound_sid, has_stable_id=ev_obj["has_stable_id"])
+            else:
+                matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
+                if matched_sid:
+                    ev_obj = _rebind_sync_id(ev_obj, matched_sid)
+                elif (
+                    secondary_fallback_sync_id
+                    and secondary_fallback_sync_id != ev_obj["sync_id"]
+                    and secondary_fallback_sync_id not in claimed_sync_ids
+                    and secondary_fallback_sync_id in existing_index
+                    and ":url-" not in secondary_fallback_sync_id
+                ):
+                    # Slot-unique secondary fallback already exists (e.g. manually drifted time/date):
+                    # restore it rather than silently dropping the event.
+                    ev_obj = _rebind_sync_id(ev_obj, secondary_fallback_sync_id, has_stable_id=ev_obj["has_stable_id"])
+                else:
+                    return False
+        elif not _is_exact_slot_match(cur_exact, ev_obj):
+            # cur_exact is loosely compatible (e.g. all-day vs timed, or different due date),
+            # so prefer an unclaimed existing exact-slot match if one already exists.
+            exact_alt_sid: Optional[str] = None
+            for cand_sid in alt_candidates:
+                if cand_sid in claimed_sync_ids:
+                    continue
+                cand_ex = existing_index.get(cand_sid)
+                if (
+                    cand_ex is not None
+                    and _is_compatible_existing_match(cand_ex, ev_obj, cand_sid, fuzzy_threshold)
+                    and _is_exact_slot_match(cand_ex, ev_obj)
+                ):
+                    exact_alt_sid = cand_sid
+                    break
+            if exact_alt_sid is not None:
+                ev_obj = _rebind_sync_id(ev_obj, exact_alt_sid, has_stable_id=ev_obj["has_stable_id"])
+            else:
+                matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
+                if matched_sid and matched_sid != ev_obj["sync_id"] and matched_sid in existing_index:
+                    matched_ex = existing_index[matched_sid]
+                    cand_norm = _normalize_for_fuzzy(ev_obj.get("summary"))
+                    ex_norm = matched_ex.get("fuzzy_title") or _normalize_for_fuzzy(matched_ex.get("summary"))
+                    if cand_norm and cand_norm == ex_norm and _is_exact_slot_match(matched_ex, ev_obj):
+                        ev_obj = _rebind_sync_id(ev_obj, matched_sid)
     if ev_obj["sync_id"] not in existing_index:
         matched_sid = _find_external_id_existing_match(ev_obj, existing_index, claimed_sync_ids)
         if not matched_sid:
@@ -794,13 +997,52 @@ def _claim_desired_event(
         if matched_sid:
             ev_obj = _rebind_sync_id(ev_obj, matched_sid)
     if ev_obj["sync_id"] in claimed_sync_ids:
-        ev_obj = _rebind_sync_id(ev_obj, fallback_sync_id, has_stable_id=ev_obj["has_stable_id"])
-        if ev_obj["sync_id"] not in existing_index:
-            matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
-            if matched_sid:
-                ev_obj = _rebind_sync_id(ev_obj, matched_sid)
+        alt_candidates = [
+            alt_sid
+            for alt_sid in (fallback_sync_id, secondary_fallback_sync_id)
+            if alt_sid and alt_sid != ev_obj["sync_id"]
+        ]
+        ordered_alts: List[str] = []
+        for alt_sid in alt_candidates:
+            if alt_sid in claimed_sync_ids:
+                continue
+            ex_alt = existing_index.get(alt_sid)
+            if (
+                ex_alt is not None
+                and (ext_id or _is_compatible_existing_match(ex_alt, ev_obj, alt_sid, fuzzy_threshold))
+                and _is_exact_slot_match(ex_alt, ev_obj)
+            ):
+                ordered_alts.append(alt_sid)
+        for alt_sid in alt_candidates:
+            if alt_sid in ordered_alts or alt_sid in claimed_sync_ids:
+                continue
+            ex_alt = existing_index.get(alt_sid)
+            if ex_alt is not None and (ext_id or _is_compatible_existing_match(ex_alt, ev_obj, alt_sid, fuzzy_threshold)):
+                ordered_alts.append(alt_sid)
+        for alt_sid in alt_candidates:
+            if alt_sid in ordered_alts or alt_sid in claimed_sync_ids:
+                continue
+            if alt_sid not in existing_index:
+                ordered_alts.append(alt_sid)
+        for alt_sid in ordered_alts:
+            ev_obj = _rebind_sync_id(ev_obj, alt_sid, has_stable_id=ev_obj["has_stable_id"])
+            if ev_obj["sync_id"] not in existing_index:
+                matched_sid = _find_fuzzy_existing_match(ev_obj, existing_index, claimed_sync_ids, fuzzy_threshold)
+                if matched_sid:
+                    ev_obj = _rebind_sync_id(ev_obj, matched_sid)
+            if ev_obj["sync_id"] not in claimed_sync_ids:
+                break
         if ev_obj["sync_id"] in claimed_sync_ids:
-            return False
+            if (
+                secondary_fallback_sync_id
+                and secondary_fallback_sync_id != ev_obj["sync_id"]
+                and secondary_fallback_sync_id not in claimed_sync_ids
+                and secondary_fallback_sync_id in existing_index
+                and ":url-" not in secondary_fallback_sync_id
+            ):
+                ev_obj = _rebind_sync_id(ev_obj, secondary_fallback_sync_id, has_stable_id=ev_obj["has_stable_id"])
+            else:
+                return False
     if ext_key:
         claimed_external_ids.add(ext_key)
     claimed_signatures.add(signature)
@@ -969,6 +1211,7 @@ def build_desired_events(
         ),
     )
     valid_assignments_for_digest: List[Dict[str, Any]] = []
+    seen_digest_keys: set[Tuple[str, ...]] = set()
     for item in assignments:
         if not isinstance(item, dict):
             continue
@@ -986,17 +1229,29 @@ def build_desired_events(
         due_time = _parse_hhmm(item.get("due_time"))
         url = _norm_text(item.get("url"))
         details = _norm_text(item.get("details") or item.get("notes") or item.get("note"))
+        ext_id = _norm_text(item.get("external_id"))
+        ext_slug = _slug_id(ext_id) if ext_id else ""
+        clean_title = _strip_redundant_assignment_prefix(title, subject)
 
-        valid_assignments_for_digest.append(
-            {
-                "source": source,
-                "subject": subject,
-                "title": title,
-                "due_date": due_date_obj.isoformat() if due_date_obj else "期限未定",
-                "due_time": item.get("due_time") or "",
-                "submitted": submitted,
-            }
-        )
+        if not (due_date_obj and window_start and due_date_obj < window_start):
+            digest_due = due_date_obj.isoformat() if due_date_obj else "期限未定"
+            digest_key = (
+                source,
+                ext_slug if ext_slug else _normalize_for_fuzzy(f"{subject} {clean_title}"),
+                digest_due,
+            )
+            if digest_key not in seen_digest_keys:
+                seen_digest_keys.add(digest_key)
+                valid_assignments_for_digest.append(
+                    {
+                        "source": source,
+                        "subject": subject,
+                        "title": clean_title,
+                        "due_date": digest_due,
+                        "due_time": f"{due_time[0]:02d}:{due_time[1]:02d}" if due_time else _norm_text(item.get("due_time")),
+                        "submitted": submitted,
+                    }
+                )
 
         if not due_date_obj:
             continue
@@ -1004,12 +1259,9 @@ def build_desired_events(
         if window_start and due_date_obj < window_start:
             continue
         if window_end and due_date_obj > window_end:
-            deferred_future_notes.append(f"[課題/{due_date_obj.isoformat()}] {subject + ' ' if subject else ''}{title}")
+            deferred_future_notes.append(f"[課題/{due_date_obj.isoformat()}] {subject + ' ' if subject else ''}{clean_title}")
             continue
 
-        ext_id = _norm_text(item.get("external_id"))
-        ext_slug = _slug_id(ext_id) if ext_id else ""
-        clean_title = _strip_redundant_assignment_prefix(title, subject)
         url_id = extract_url_stable_id(url)
         if ext_id:
             sync_id = f"{source}:assignment:{ext_slug}"
@@ -1069,7 +1321,8 @@ def build_desired_events(
 
         main_claimed = _claim_desired_event(
             ev_obj=ev_obj,
-            fallback_sync_id=f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}",
+            fallback_sync_id=f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title))}",
+            secondary_fallback_sync_id=f"{source}:assignment:{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}",
             signature=(
                 "assignment", source, ext_slug or url_id, due_date_obj.isoformat(),
                 _normalize_for_fuzzy(f"{subject} {clean_title}"),
@@ -1129,10 +1382,26 @@ def build_desired_events(
                 external_id=ext_slug,
             )
 
+            fallback_notice_sid = (
+                f"{source}:assignment-notice:"
+                f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title))}"
+            )
+            fallback_notice_sid_dated = (
+                f"{source}:assignment-notice:"
+                f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}"
+            )
             existing_notice_sid: Optional[str] = None
-            if notice_sync_id in existing_index:
+            if ext_id and notice_sync_id in existing_index and notice_sync_id not in claimed_sync_ids:
                 existing_notice_sid = notice_sync_id
-            else:
+            if existing_notice_sid is None:
+                existing_notice_sid = _select_best_existing_candidate(
+                    [notice_sync_id, fallback_notice_sid, fallback_notice_sid_dated],
+                    notice_ev,
+                    existing_index,
+                    claimed_sync_ids,
+                    fuzzy_threshold,
+                )
+            if existing_notice_sid is None:
                 existing_notice_sid = _find_external_id_existing_match(
                     notice_ev, existing_index, claimed_sync_ids
                 )
@@ -1175,10 +1444,8 @@ def build_desired_events(
                         )
                 _claim_desired_event(
                     ev_obj=notice_ev,
-                    fallback_sync_id=(
-                        f"{source}:assignment-notice:"
-                        f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}"
-                    ),
+                    fallback_sync_id=fallback_notice_sid,
+                    secondary_fallback_sync_id=fallback_notice_sid_dated,
                     signature=(
                         "assignment-notice", source, ext_slug or url_id,
                         notice_ev["target_date"],
@@ -1248,10 +1515,26 @@ def build_desired_events(
                 external_id=ext_slug,
             )
 
+            fallback_overdue_sid = (
+                f"{source}:assignment-overdue:"
+                f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title))}"
+            )
+            fallback_overdue_sid_dated = (
+                f"{source}:assignment-overdue:"
+                f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}"
+            )
             existing_overdue_sid: Optional[str] = None
-            if overdue_sync_id in existing_index:
+            if ext_id and overdue_sync_id in existing_index and overdue_sync_id not in claimed_sync_ids:
                 existing_overdue_sid = overdue_sync_id
-            else:
+            if existing_overdue_sid is None:
+                existing_overdue_sid = _select_best_existing_candidate(
+                    [overdue_sync_id, fallback_overdue_sid, fallback_overdue_sid_dated],
+                    overdue_ev,
+                    existing_index,
+                    claimed_sync_ids,
+                    fuzzy_threshold,
+                )
+            if existing_overdue_sid is None:
                 existing_overdue_sid = _find_external_id_existing_match(
                     overdue_ev, existing_index, claimed_sync_ids
                 )
@@ -1287,12 +1570,11 @@ def build_desired_events(
                         )
                 _claim_desired_event(
                     ev_obj=overdue_ev,
-                    fallback_sync_id=(
-                        f"{source}:assignment-overdue:"
-                        f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title), due_date_obj.isoformat())}"
-                    ),
+                    fallback_sync_id=fallback_overdue_sid,
+                    secondary_fallback_sync_id=fallback_overdue_sid_dated,
                     signature=(
                         "assignment-overdue", source, ext_slug or url_id,
+                        due_date_obj.isoformat(),
                         overdue_ev["target_date"],
                         _normalize_for_fuzzy(f"{subject} {clean_title}"),
                         "submitted" if submitted else "pending",
@@ -1396,13 +1678,17 @@ def build_desired_events(
             external_id=ext_slug,
         )
 
+        start_hm_str = f"{start_hm[0]:02d}:{start_hm[1]:02d}" if start_hm else ""
         _claim_desired_event(
             ev_obj=ev_obj,
             fallback_sync_id=f"{source}:event:{_stable_hash(source, _normalize_for_fuzzy(title), date_obj.isoformat())}",
+            secondary_fallback_sync_id=(
+                f"{source}:event:{_stable_hash(source, _normalize_for_fuzzy(title), date_obj.isoformat(), start_hm_str or 'allday')}"
+            ),
             signature=(
                 "event", date_obj.isoformat(),
                 _normalize_for_fuzzy(title),
-                f"{start_hm[0]:02d}:{start_hm[1]:02d}" if start_hm else "",
+                start_hm_str,
             ),
             existing_index=existing_index,
             claimed_sync_ids=claimed_sync_ids,
@@ -1472,7 +1758,8 @@ def build_desired_events(
                 if not isinstance(n, dict):
                     continue
                 src = _norm_text(n.get("source"))
-                src_label = "Classi" if src.lower() == "classi" else "ロイロ" if "loilo" in src.lower() else (src or "学校")
+                src_fam = _source_family(src)
+                src_label = "Classi" if src_fam == "classi" else "ロイロ" if src_fam == "loilo" else (src or "学校")
                 n_title = _norm_text(n.get("title")) or "(無題)"
                 n_sum = _norm_text(n.get("summary") or n.get("notes") or n.get("note"))
                 n_date = _norm_text(n.get("posted_date") or n.get("date"))
@@ -1498,17 +1785,22 @@ def build_desired_events(
 
         st_hm = _parse_hhmm(ms_cfg.get("start_time", "06:00")) or (6, 0)
         en_hm = _parse_hhmm(ms_cfg.get("end_time", "06:30")) or (6, 30)
-        if en_hm <= st_hm:
-            en_dt = dt.datetime(2000, 1, 1, st_hm[0], st_hm[1]) + dt.timedelta(minutes=30)
-            en_hm = (en_dt.hour, en_dt.minute)
+        summary_start_dt = dt.datetime(
+            summary_date_obj.year, summary_date_obj.month, summary_date_obj.day, st_hm[0], st_hm[1], tzinfo=JST
+        )
+        summary_end_dt = dt.datetime(
+            summary_date_obj.year, summary_date_obj.month, summary_date_obj.day, en_hm[0], en_hm[1], tzinfo=JST
+        )
+        if summary_end_dt <= summary_start_dt:
+            summary_end_dt = summary_start_dt + dt.timedelta(minutes=30)
         desired.append(
             _make_desired_event(
                 sync_id=f"daily-summary:{summary_date}",
                 summary=summary_title,
                 body_lines=body_lines,
                 all_day=False,
-                start=_fmt_rfc3339(summary_date_obj, st_hm[0], st_hm[1]),
-                end=_fmt_rfc3339(summary_date_obj, en_hm[0], en_hm[1]),
+                start=summary_start_dt.isoformat(),
+                end=summary_end_dt.isoformat(),
                 color_id=summary_color,
                 has_stable_id=True,
                 source="daily-summary",
@@ -1836,7 +2128,19 @@ def render_shell_commands(plan: Dict[str, Any]) -> str:
 def _is_delete_command(action_type: str, argv: List[str]) -> bool:
     if action_type == "delete":
         return True
-    return any(tok in ("delete", "calendar.events.delete") for tok in argv)
+    return any(tok in ("delete", "calendar.events.delete") for tok in argv[:4])
+
+
+def _extract_json_error(stdout: str) -> str:
+    s = (stdout or "").strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict) and obj.get("error"):
+                return json.dumps(obj["error"], ensure_ascii=False)
+        except Exception:
+            pass
+    return ""
 
 
 def _is_auth_error_blob(stdout: str, stderr: str, returncode: int = 1) -> bool:
@@ -1930,8 +2234,14 @@ def execute_sync_plan(
                     break
 
                 if rc == 0:
-                    cmd_ok = True
-                    break
+                    json_err = _extract_json_error(stdout)
+                    if not json_err:
+                        cmd_ok = True
+                        break
+                    rc = 1
+                    last_rc = 1
+                    blob = f"{json_err}\n{stderr}".strip()
+                    last_err = json_err[:300]
 
                 if is_del and NOT_FOUND_RE.search(blob):
                     tolerated_404 += 1
@@ -1945,6 +2255,8 @@ def execute_sync_plan(
 
                 if stderr.strip():
                     print(stderr.strip(), file=sys.stderr)
+                elif last_err:
+                    print(last_err, file=sys.stderr)
                 action_ok = False
                 failures.append(
                     {
@@ -2117,10 +2429,17 @@ def check_unchanged_scrape(data_dir: Path, config: Dict[str, Any], now_jst: Opti
     if (raw.get("classi") or {}).get("status") != "ok" or (raw.get("loilo") or {}).get("status") != "ok":
         return {"unchanged": False, "reason": "source_not_ok", "summary_date": cur_summary_date}
 
-    is_same = prev.get("content_hash") == cur_hash and prev.get("summary_date") == cur_summary_date
+    cur_run_date = window["run_date"]
+    prev_run_date = prev.get("run_date") or (str(prev.get("synced_at") or "")[:10] or None)
+    if prev_run_date and not _parse_date(prev_run_date):
+        prev_run_date = None
+    run_date_ok = (not prev_run_date) or (prev_run_date == cur_run_date)
+    is_same = prev.get("content_hash") == cur_hash and prev.get("summary_date") == cur_summary_date and run_date_ok
     return {
         "unchanged": is_same,
         "content_hash": cur_hash,
+        "run_date": cur_run_date,
+        "prev_run_date": prev_run_date,
         "summary_date": cur_summary_date,
         "prev_summary_date": prev.get("summary_date"),
     }
@@ -2141,6 +2460,7 @@ def record_synced_state(data_dir: Path, config: Dict[str, Any], now_jst: Optiona
             pass
     payload = {
         "content_hash": content_hash,
+        "run_date": window["run_date"],
         "summary_date": window["summary_date"],
         "synced_at": window["now_jst"],
     }
