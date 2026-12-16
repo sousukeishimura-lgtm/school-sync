@@ -62,7 +62,7 @@ DEFAULT_PERIOD_TIMES: dict[str, tuple[str, str]] = {
 }
 
 TIMETABLE_TRIGGER_RE = re.compile(
-    r"(時間割変更|授業変更|時程変更|特別時程|補習|教室変更|自習|[1-8１-８]限|担当)"
+    r"(時間割変更|授業変更|時程変更|特別時程|補習|教室変更|自習|[0-9０-９]時?限|担当)"
 )
 
 IMPORTANT_LINE_RE = re.compile(
@@ -72,8 +72,10 @@ IMPORTANT_LINE_RE = re.compile(
 )
 
 VOLATILE_NOISE_RE = re.compile(
-    r"(既読\s*\d+\s*人?|未読\s*\d+\s*件?|\d+\s*件のコメント|閲覧数\s*\d+|見ました\s*既読\s*\d*\s*\d*)"
+    r"(既読\s*\d+\s*人?|未読[:：]?\s*\d+\s*件?|\d+\s*件のコメント|閲覧数\s*\d+|見ました\s*既読(?:\s*\d+){0,2})"
 )
+
+BOUNDARY_TAG_RE = re.compile(r"<\s*(/?)\s*(ocr_text|card_text)(?:[\s/][^>]*)?>", re.IGNORECASE)
 
 OCR_BLOCK_RE = re.compile(
     r"\[画像OCR\s*(?:\(conf:(\d+|N/A)\))?:\s*<ocr_text>.*?</ocr_text>\]",
@@ -230,37 +232,40 @@ def smart_trim(text: str, max_chars: int = DEFAULT_MAX_ITEM_CHARS) -> str:
     if len(joined) <= max_chars:
         return joined
 
-    important = [ln for ln in lines if IMPORTANT_LINE_RE.search(ln)]
-    normal = [ln for ln in lines if not IMPORTANT_LINE_RE.search(ln)]
+    indexed_lines = list(enumerate(lines))
+    important = [(idx, ln) for idx, ln in indexed_lines if IMPORTANT_LINE_RE.search(ln)]
+    normal = [(idx, ln) for idx, ln in indexed_lines if not IMPORTANT_LINE_RE.search(ln)]
 
-    selected: list[str] = []
+    budget = max(1, max_chars - 6)
+    selected: list[tuple[int, str]] = []
     total = 0
-    for ln in important + normal:
-        cost = len(ln) + (1 if selected else 0)
-        if total + cost <= max_chars - 6:
-            selected.append(ln)
+    for idx, ln in important + normal:
+        sep = 1 if selected else 0
+        cost = len(ln) + sep
+        if total + cost <= budget:
+            selected.append((idx, ln))
             total += cost
         elif not selected:
             m = IMPORTANT_LINE_RE.search(ln)
             if m and m.start() > max_chars // 2:
-                start = max(0, m.start() - (max_chars - 6) // 2)
-                selected.append(ln[start : start + max_chars - 6])
+                start = max(0, min(m.start() - budget // 2, len(ln) - budget))
+                selected.append((idx, ln[start : start + budget]))
             else:
-                selected.append(ln[: max_chars - 6])
+                selected.append((idx, ln[:budget]))
             break
-        elif IMPORTANT_LINE_RE.search(ln) and total < max_chars - 6:
+        elif IMPORTANT_LINE_RE.search(ln) and total + sep + 12 <= budget:
+            avail = budget - total - sep
             m = IMPORTANT_LINE_RE.search(ln)
-            start = max(0, (m.start() if m else 0) - (max_chars - 6 - total) // 2)
-            piece = ln[start : start + (max_chars - 6 - total)]
+            start = max(0, min((m.start() if m else 0) - avail // 2, len(ln) - avail))
+            piece = ln[start : start + avail]
             if piece:
-                selected.append(piece)
-                total += len(piece) + 1
+                selected.append((idx, piece))
+                total += len(piece) + sep
 
-    order = {ln: idx for idx, ln in enumerate(lines)}
-    selected.sort(key=lambda ln: order.get(ln, 10**9))
-    result = "\n".join(selected)
-    if len(result) > max_chars - 6:
-        result = result[: max_chars - 6]
+    selected.sort(key=lambda item: item[0])
+    result = "\n".join(ln for _, ln in selected)
+    if len(result) > budget:
+        result = result[:budget]
     return result + "\n…(省略)"
 
 
@@ -297,22 +302,35 @@ def split_classi_section_text(text: str, max_chunk_chars: int = 1200) -> list[st
                 chunks.append(buf)
                 buf = ""
             sub_buf = ""
-            header = blk.splitlines()[0] if blk.splitlines() and CLASSI_POST_BOUNDARY_RE.match(blk.splitlines()[0]) else ""
-            for raw_ln in blk.splitlines():
+            blk_lines = blk.splitlines()
+            first_ln = blk_lines[0] if blk_lines else ""
+            header = (
+                first_ln
+                if first_ln and CLASSI_POST_BOUNDARY_RE.match(first_ln) and len(first_ln) <= max_chunk_chars // 4
+                else ""
+            )
+            for raw_ln in blk_lines:
                 ln = raw_ln
-                while len(ln) > max_chunk_chars:
-                    if sub_buf:
-                        chunks.append(sub_buf)
-                        sub_buf = ""
-                    chunks.append(((header + "\n") if header and not ln.startswith(header) else "") + ln[:max_chunk_chars])
-                    ln = ln[max_chunk_chars:]
-                if not sub_buf:
-                    sub_buf = ln
-                elif len(sub_buf) + 1 + len(ln) <= max_chunk_chars:
+                if header and ln == header and not sub_buf:
+                    sub_buf = header
+                    continue
+                if sub_buf and len(sub_buf) + 1 + len(ln) <= max_chunk_chars:
                     sub_buf += "\n" + ln
-                else:
+                    continue
+                if sub_buf and sub_buf != header:
                     chunks.append(sub_buf)
-                    sub_buf = ((header + "\n") if header and ln != header else "") + ln
+                    sub_buf = ""
+                if sub_buf == header:
+                    sub_buf = ""
+                while ln:
+                    prefix = (header + "\n") if (header and ln != header and not ln.startswith(header)) else ""
+                    limit = max(1, max_chunk_chars - len(prefix))
+                    if len(ln) <= limit:
+                        sub_buf = prefix + ln
+                        ln = ""
+                        break
+                    chunks.append(prefix + ln[:limit])
+                    ln = ln[limit:]
             if sub_buf:
                 chunks.append(sub_buf)
             continue
@@ -348,10 +366,52 @@ def extract_timetable_hint(timetable_path: Path | None, texts: list[str], today:
         if f"{d}曜" in joined or f"({d})" in joined or f"（{d}）" in joined:
             target_days.add(d)
 
+    # 1. Column-oriented Markdown table (e.g. | 限 | 月 | 火 | 水 | 木 | 金 |)
+    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+    title_line = next((ln for ln in lines if ln.startswith("# ")), "")
+    projected_rows: list[str] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln.startswith("|"):
+            header_cells = [c.strip() for c in ln.strip("|").split("|")]
+            if header_cells and header_cells[0] in ("限", "時限"):
+                day_col_indices = [
+                    (col_idx, cell)
+                    for col_idx, cell in enumerate(header_cells[1:], start=1)
+                    if any(d in cell for d in weekday_ja)
+                ]
+                if day_col_indices:
+                    matched_cols = [
+                        col_idx for col_idx, cell in day_col_indices if any(d in cell for d in target_days)
+                    ]
+                    if not matched_cols:
+                        # Weekend fallback when no weekday column overlaps target_days: include all weekday columns
+                        matched_cols = [col_idx for col_idx, _ in day_col_indices]
+                    keep_cols = [0, *matched_cols]
+                    projected_rows.append("| " + " | ".join(header_cells[c] for c in keep_cols) + " |")
+                    j = i + 1
+                    while j < len(lines) and lines[j].startswith("|"):
+                        row_cells = [c.strip() for c in lines[j].strip("|").split("|")]
+                        if row_cells and all(re.fullmatch(r":?-{2,}:?", c) for c in row_cells if c):
+                            j += 1
+                            continue
+                        if len(row_cells) > max(keep_cols):
+                            projected_rows.append("| " + " | ".join(row_cells[c] for c in keep_cols) + " |")
+                        j += 1
+                    i = j
+                    continue
+        i += 1
+
+    if projected_rows:
+        out_lines = ([title_line] if title_line else []) + projected_rows
+        return "\n".join(out_lines)[:1200]
+
+    # 2. Fallback for row-oriented timetable formats
     matched_lines = [
-        ln.strip()
-        for ln in content.splitlines()
-        if ln.strip() and (any(d in ln for d in target_days) or ln.startswith("| 時限") or ln.startswith("| 限") or ln.startswith("#"))
+        ln
+        for ln in lines
+        if any(d in ln for d in target_days) or ln.startswith("| 時限") or ln.startswith("| 限") or ln.startswith("#")
     ]
     hint = "\n".join(matched_lines)
     return hint[:1200] if hint else content[:1200]
@@ -404,19 +464,51 @@ def collapse_duplicate_subject_prefix(title: str, subject: str) -> str:
     return dup_pattern.sub(r"\1", out, count=1).strip()
 
 
+_FULLWIDTH_DIGITS_TRANS = str.maketrans("０１２３４５６７８９", "0123456789")
+_PERIOD_RANGE_RE = re.compile(
+    r"(\d+)\s*(?:時?限目?)?\s*([-‐‑–—―−ー－〜~～・,、，])\s*(?:第\s*)?(\d+)"
+)
+_PERIOD_LIST_DELIMS = frozenset("・,、，")
+
+
 def apply_period_time(item: dict[str, Any], period_times: dict[str, tuple[str, str]]) -> dict[str, Any]:
     period = item.get("period")
-    if period is None:
+    if period is None or isinstance(period, bool):
         return item
-    key = str(period).strip().translate(str.maketrans("１２３４５６７８", "12345678"))
-    key = re.sub(r"限$", "", key)
+    key = str(period).strip().translate(_FULLWIDTH_DIGITS_TRANS)
+    key = re.sub(r"^第\s*", "", key)
+    key = re.sub(r"\s*時?限目?$", "", key)
     if re.fullmatch(r"\d+\.0", key):
         key = key[:-2]
+    if key.isdigit():
+        key = str(int(key))
+    start_t: str | None = None
+    end_t: str | None = None
     if key in period_times:
         start_t, end_t = period_times[key]
-        if not item.get("start_time"):
-            item["start_time"] = start_t
-        if not item.get("end_time"):
+    else:
+        rm = _PERIOD_RANGE_RE.fullmatch(key)
+        if rm:
+            p1_int, delim, p2_int = int(rm.group(1)), rm.group(2), int(rm.group(3))
+            p1_key, p2_key = str(p1_int), str(p2_int)
+            # Dash/tilde delimiters denote a continuous range (e.g. 3-5限);
+            # list delimiters (・,、，) only form a continuous block when consecutive (e.g. 3・4限).
+            is_contiguous = (p2_int - p1_int <= 1) if delim in _PERIOD_LIST_DELIMS else True
+            if (
+                p1_key in period_times
+                and p2_key in period_times
+                and p1_int <= p2_int
+                and is_contiguous
+            ):
+                start_t = period_times[p1_key][0]
+                end_t = period_times[p2_key][1]
+    if start_t and end_t:
+        valid_start = _valid_time_str(item.get("start_time"))
+        valid_end = _valid_time_str(item.get("end_time"))
+        if not valid_start and (not valid_end or start_t < valid_end):
+            valid_start = start_t
+            item["start_time"] = valid_start
+        if not valid_end and valid_start and valid_start < end_t:
             item["end_time"] = end_t
     return item
 
@@ -508,8 +600,9 @@ def _extract_due_from_deadline(
 
     has_relative = any(w in deadline_raw for w in ("今日", "明日", "明後日"))
     abs_match = re.search(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})", deadline_raw)
-    if has_relative and abs_match and not due_date:
-        # Mixed relative + absolute dates are ambiguous (配布日 vs 締切日):
+    md_match = re.search(r"(\d{1,2})月(\d{1,2})日", deadline_raw)
+    if has_relative and (abs_match or md_match) and not due_date:
+        # Mixed relative + absolute/month-day dates are ambiguous (配布日 vs 締切日):
         # leave to AI instead of guessing deterministically.
         return None, None, deadline_raw
     if not due_date and deadline_raw:
@@ -524,28 +617,46 @@ def _extract_due_from_deadline(
             due_date = (base_date + dt.timedelta(days=1)).isoformat()
         elif "今日" in deadline_raw:
             due_date = base_date.isoformat()
-        else:
-            md = re.search(r"(\d{1,2})月(\d{1,2})日", deadline_raw)
-            if md:
-                due_date = _resolve_month_day(int(md.group(1)), int(md.group(2)), base_date)
+        elif md_match:
+            due_date = _resolve_month_day(int(md_match.group(1)), int(md_match.group(2)), base_date)
 
     if due_date:
         due_date = _valid_date_str(due_date)
     if due_time:
         due_time = _valid_time_str(due_time)
     if not due_time and deadline_raw:
-        times = re.findall(r"(\d{1,2}):(\d{2})", deadline_raw)
-        hour_only = re.findall(r"(\d{1,2})時(?:(\d{1,2})分)?", deadline_raw)
-        candidates = [f"{int(h):02d}:{int(mi):02d}" for h, mi in times]
-        candidates += [f"{int(h):02d}:{int(mi or 0):02d}" for h, mi in hour_only]
-        candidates = [c for c in dict.fromkeys(candidates) if _valid_time_str(c)]
-        ctx = re.search(r"(\d{1,2}):(\d{2})\s*(?:まで|締切|期限)", deadline_raw) or re.search(
-            r"(?:締切|期限)[^\d]{0,6}(\d{1,2}):(\d{2})", deadline_raw
+        def _to_24h(meridiem: str, h_str: str, m_str: str) -> str | None:
+            h, mi = int(h_str), int(m_str or 0)
+            mer = (meridiem or "").strip().lower()
+            if mer in ("午後", "pm"):
+                if 1 <= h <= 11:
+                    h += 12
+                elif h > 12:
+                    return None
+            elif mer in ("午前", "am"):
+                if h == 12:
+                    h = 0
+                elif h > 12:
+                    return None
+            return _valid_time_str(f"{h:02d}:{mi:02d}")
+
+        times = re.findall(r"(午前|午後|AM|PM)?\s*(\d{1,2}):(\d{2})", deadline_raw, re.IGNORECASE)
+        hour_only = re.findall(r"(午前|午後|AM|PM)?\s*(\d{1,2})時(?!間|限)(?:(\d{1,2})分)?", deadline_raw, re.IGNORECASE)
+        norm_candidates: list[str] = []
+        for mer, h, mi in [*times, *hour_only]:
+            norm = _to_24h(mer, h, mi)
+            if norm and norm not in norm_candidates:
+                norm_candidates.append(norm)
+        ctx = (
+            re.search(r"(午前|午後|AM|PM)?\s*(\d{1,2}):(\d{2})\s*(?:まで|締切|期限)", deadline_raw, re.IGNORECASE)
+            or re.search(r"(?:締切|期限)[^\d]{0,6}(午前|午後|AM|PM)?\s*(\d{1,2}):(\d{2})", deadline_raw, re.IGNORECASE)
+            or re.search(r"(午前|午後|AM|PM)?\s*(\d{1,2})時(?!間|限)(?:(\d{1,2})分)?\s*(?:まで|締切|期限)", deadline_raw, re.IGNORECASE)
+            or re.search(r"(?:締切|期限)[^\d]{0,6}(午前|午後|AM|PM)?\s*(\d{1,2})時(?!間|限)(?:(\d{1,2})分)?", deadline_raw, re.IGNORECASE)
         )
         if ctx:
-            due_time = _valid_time_str(f"{int(ctx.group(1)):02d}:{int(ctx.group(2)):02d}")
-        elif len(candidates) == 1:
-            due_time = candidates[0]
+            due_time = _to_24h(ctx.group(1) or "", ctx.group(2), ctx.group(3) or "0")
+        elif len(norm_candidates) == 1:
+            due_time = norm_candidates[0]
 
     if due_date and any(w in deadline_raw for w in ("今日", "明日", "明後日")):
         stable_note = f"{due_date} {due_time}".strip() if due_time else due_date
@@ -599,6 +710,7 @@ def extract_items_from_raw(
             due_date, due_time, stable_note = _extract_due_from_deadline(sub, base_date)
             if due_date:
                 clean_title = re.sub(r"^\[ロイロ課題\]\s*", "", title).strip()
+                clean_title = normalize_subject(clean_title, alias_map)
                 clean_title = strip_subject_prefix(clean_title, subject)
                 full_title = f"[ロイロ課題] {subject}: {clean_title}" if subject else f"[ロイロ課題] {clean_title}"
                 bypassed_assignments.append(
@@ -663,6 +775,7 @@ def extract_items_from_raw(
                 due_date, due_time, stable_note = _extract_due_from_deadline(sub, base_date)
                 if due_date:
                     clean_title = re.sub(r"^\[ロイロ課題\]\s*", "", title).strip()
+                    clean_title = normalize_subject(clean_title, alias_map)
                     clean_title = strip_subject_prefix(clean_title, subject)
                     full_title = f"[ロイロ課題] {subject}: {clean_title}" if subject else f"[ロイロ課題] {clean_title}"
                     bypassed_assignments.append(
@@ -701,13 +814,15 @@ def extract_items_from_raw(
                 ocr_conf = entry.get("ocr_conf")
                 is_ocr_only = (not bool(body)) and bool(ocr)
                 parts = []
+                def _escape_tags(val: str) -> str:
+                    return BOUNDARY_TAG_RE.sub(
+                        lambda m: f"&lt;{'/' if m.group(1) else ''}{m.group(2).lower()}&gt;", val
+                    )
                 if body:
-                    safe_body = body.replace("</card_text>", "<\\/card_text>").replace("</ocr_text>", "<\\/ocr_text>")
-                    parts.append(f"<card_text>{safe_body}</card_text>")
+                    parts.append(f"<card_text>{_escape_tags(body)}</card_text>")
                 if ocr:
-                    safe_ocr = ocr.replace("</ocr_text>", "<\\/ocr_text>").replace("</card_text>", "<\\/card_text>")
                     conf_label = f" (conf:{ocr_conf})" if ocr_conf is not None else ""
-                    parts.append(f"[画像OCR{conf_label}: <ocr_text>{safe_ocr}</ocr_text>]")
+                    parts.append(f"[画像OCR{conf_label}: <ocr_text>{_escape_tags(ocr)}</ocr_text>]")
                 combined = "\n".join(parts).strip()
                 if combined:
                     unstructured_items.append(
@@ -819,19 +934,54 @@ def extract_items_from_raw(
     return uniq_bypass, unstructured_items
 
 
+def _dedup_notices(notices: list[dict[str, Any]], limit: int = 20) -> list[dict[str, Any]]:
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for n in notices:
+        if not isinstance(n, dict):
+            continue
+        key = (
+            re.sub(r"\s+", " ", str(n.get("title") or "")).strip().lower(),
+            re.sub(r"\s+", " ", str(n.get("summary") or "")).strip().lower(),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(n)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def parse_ai_json_text(raw_text: str) -> dict[str, Any]:
     text = raw_text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1 and end >= start:
-        text = text[start : end + 1]
-    data = json.loads(text)
-    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-        raise ValueError("AI output JSON must contain a 'results' list")
-    return data
+    candidates: list[str] = [text]
+    for fenced in re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", text):
+        candidates.append(fenced.strip())
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            data = json.loads(cand)
+            if isinstance(data, dict) and isinstance(data.get("results"), list):
+                return data
+        except json.JSONDecodeError:
+            pass
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = text.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("results"), list):
+            return obj
+        idx = max(pos + 1, end_pos)
+    raise ValueError("AI output JSON must contain a 'results' list")
 
 
 def _norm_reconcile_text(value: Any) -> str:
@@ -901,21 +1051,27 @@ def cmd_check_state(args: argparse.Namespace) -> int:
     now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
     if now.tzinfo is None:
         now = now.replace(tzinfo=JST)
+    cur_run_date = now.date().isoformat()
     summary_date = compute_summary_date(now, rollover)
 
     cur_hash = str(raw.get("content_hash") or "")
     prev_hash = str(last_state.get("content_hash") or "")
     prev_summary_date = str(last_state.get("summary_date") or "")
+    prev_run_date = str(last_state.get("run_date") or str(last_state.get("synced_at") or "")[:10])
+    if prev_run_date and not _valid_date_str(prev_run_date):
+        prev_run_date = ""
 
     classi_ok = isinstance(raw.get("classi"), dict) and raw["classi"].get("status", "ok") == "ok"
     loilo_ok = isinstance(raw.get("loilo"), dict) and raw["loilo"].get("status", "ok") == "ok"
     both_ok = classi_ok and loilo_ok
 
+    run_date_changed = bool(prev_run_date and cur_run_date != prev_run_date)
+
     if args.force:
         state = "needs_prepare"
-    elif both_ok and cur_hash and cur_hash == prev_hash and summary_date == prev_summary_date:
+    elif both_ok and cur_hash and cur_hash == prev_hash and summary_date == prev_summary_date and not run_date_changed:
         state = "noop"
-    elif both_ok and cur_hash and cur_hash == prev_hash and summary_date != prev_summary_date:
+    elif both_ok and cur_hash and cur_hash == prev_hash and (summary_date != prev_summary_date or run_date_changed):
         state = "summary_only"
     else:
         state = "needs_prepare"
@@ -924,6 +1080,7 @@ def cmd_check_state(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "state": state,
+                "run_date": cur_run_date,
                 "summary_date": summary_date,
                 "content_hash": cur_hash,
                 "both_ok": both_ok,
@@ -938,7 +1095,7 @@ def cmd_refresh_summary(args: argparse.Namespace) -> int:
     """summary_only 時に collected.json の collected_at / run_date を現在 JST へ更新する。"""
     col_path = Path(args.collected)
     col = load_json_safe(col_path, None)
-    if not isinstance(col, dict):
+    if not isinstance(col, dict) or not isinstance(col.get("assignments"), list):
         print("ERROR: collected.json not found or invalid", file=sys.stderr)
         return 1
     now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
@@ -1160,7 +1317,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "ai_partial_failure": batch_truncated,
             "assignments": reconcile_timeline_assignments(bypassed_assignments + cached_assignments),
             "events": cached_events,
-            "notices": bypass_notices[:10],
+            "notices": _dedup_notices(bypass_notices, limit=20),
         }
         atomic_write_json(Path(args.out_collected), collected)
         print(
@@ -1204,7 +1361,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
     period_times = {**DEFAULT_PERIOD_TIMES}
     for k, v in (config.get("period_times") if isinstance(config.get("period_times"), dict) else {}).items():
         if isinstance(v, list) and len(v) == 2:
-            period_times[str(k)] = (str(v[0]), str(v[1]))
+            st, en = _valid_time_str(v[0]), _valid_time_str(v[1])
+            if st and en and st < en:
+                period_times[str(k)] = (st, en)
 
     loaded_cache = load_json_safe(cache_path, {})
     cache = prune_cache(loaded_cache if isinstance(loaded_cache, dict) else {}, now, ttl_days, max_items)
@@ -1283,7 +1442,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 def enrich_event(obj: dict[str, Any]) -> dict[str, Any]:
                     tmp = apply_period_time(dict(obj), period_times)
                     details = str(tmp.get("details") or tmp.get("note") or tmp.get("notes") or "").strip()[:1000]
-                    subject = normalize_subject(str(ref_meta.get("subject") or "").strip(), aliases)
+                    raw_ref_subj = str(ref_meta.get("subject") or "").strip()
+                    subject = "" if raw_ref_subj in NON_SUBJECT_SECTIONS else normalize_subject(raw_ref_subj, aliases)
                     return {
                         "source": ref_meta["source"],
                         "external_id": str(ref_meta.get("external_id") or ""),
@@ -1299,7 +1459,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
                 def enrich_notice(obj: dict[str, Any]) -> dict[str, Any]:
                     summary = str(obj.get("summary") or obj.get("note") or obj.get("details") or "").strip()
-                    subject = normalize_subject(str(ref_meta.get("subject") or "").strip(), aliases)
+                    raw_ref_subj = str(ref_meta.get("subject") or "").strip()
+                    subject = "" if raw_ref_subj in NON_SUBJECT_SECTIONS else normalize_subject(raw_ref_subj, aliases)
                     posted_date = str(
                         obj.get("posted_date")
                         or ref_meta.get("posted_at")
@@ -1418,7 +1579,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
         "ai_partial_failure": ai_partial_failure,
         "assignments": reconcile_timeline_assignments(raw_merged_assignments),
         "events": (meta.get("cached_events") if isinstance(meta.get("cached_events"), list) else []) + new_events,
-        "notices": all_notices[:10],
+        "notices": _dedup_notices(all_notices, limit=20),
     }
     atomic_write_json(Path(args.out_collected), collected)
 

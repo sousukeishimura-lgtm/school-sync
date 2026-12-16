@@ -31,6 +31,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,10 @@ import time
 from pathlib import Path
 
 MAX_PROMPT_BYTES = 90000
+QUOTA_429_RE = re.compile(
+    r"\b(?:http\s+429|status(?:\s+code)?[:=\s]+429|error[:\s]+429|429\s+too\s+many\s+requests)\b",
+    re.IGNORECASE,
+)
 
 
 def find_agy():
@@ -95,7 +100,7 @@ def classify_error(stderr, stdout):
         "401 unauthorized",
     )):
         return "auth: agy is not signed in on this PC. Run `agy` once interactively to sign in."
-    if any(k in blob for k in ("quota", "rate limit", "resource_exhausted", "429")):
+    if any(k in blob for k in ("quota", "rate limit", "resource_exhausted", "too many requests")) or QUOTA_429_RE.search(blob):
         return "quota: agy quota/rate limit reached for the signed-in account."
     if "unknown flag" in blob or "unknown shorthand" in blob or "invalid argument" in blob:
         return "flags: this agy build rejected a flag."
@@ -108,7 +113,7 @@ def parse_json_output(stdout):
         return None
     try:
         obj = json.loads(stdout)
-        if isinstance(obj, dict):
+        if isinstance(obj, dict) and ("response" in obj or "status" in obj):
             return obj
     except json.JSONDecodeError:
         pass
@@ -174,7 +179,17 @@ def transcript_fallback(start_ts, before_snapshot=None, brain_dir=None, conversa
     if not brain.exists():
         return None, None
     if conversation:
-        target = brain / str(conversation) / ".system_generated" / "logs" / "transcript.jsonl"
+        conv_str = str(conversation)
+        if (
+            not conv_str
+            or conv_str in (".", "..")
+            or "/" in conv_str
+            or "\\" in conv_str
+            or "\x00" in conv_str
+            or ".." in conv_str
+        ):
+            return None, None
+        target = brain / conv_str / ".system_generated" / "logs" / "transcript.jsonl"
         paths = [target] if target.exists() else []
     else:
         paths = list(brain.glob("*/.system_generated/logs/transcript.jsonl"))
@@ -199,31 +214,33 @@ def transcript_fallback(start_ts, before_snapshot=None, brain_dir=None, conversa
     if not candidates:
         return None, None
     candidates.sort(key=lambda x: x[0], reverse=True)
-    _, path, prev_size, cur_size = candidates[0]
-    conv_id = path.parts[-4] if len(path.parts) >= 4 else None
-    last_text = None
-    try:
-        with path.open("rb") as fh:
-            if prev_size > 0 and cur_size >= prev_size:
-                fh.seek(prev_size)
-            raw_bytes = fh.read()
-        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-    except OSError:
-        return None, conv_id
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
+    for _, path, prev_size, cur_size in candidates:
+        conv_id = path.parts[-4] if len(path.parts) >= 4 else None
+        last_text = None
         try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
+            with path.open("rb") as fh:
+                if prev_size > 0 and cur_size >= prev_size:
+                    fh.seek(prev_size)
+                raw_bytes = fh.read()
+            lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+        except OSError:
             continue
-        etype = str(entry.get("type", "")).upper()
-        if "PLANNER_RESPONSE" in etype or etype in ("RESPONSE", "MODEL_RESPONSE"):
-            text = extract_text(entry)
-            if text:
-                last_text = text
-    return last_text, conv_id
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            etype = str(entry.get("type", "")).upper()
+            if "PLANNER_RESPONSE" in etype or etype in ("RESPONSE", "MODEL_RESPONSE"):
+                text = extract_text(entry)
+                if text:
+                    last_text = text
+        if last_text:
+            return last_text, conv_id
+    return None, None
 
 
 def ensure_keyring_env(timeout_s=180, script_path=None):
@@ -317,7 +334,15 @@ def run_agy(agy, prompt, cwd, mode, model, conversation, timeout_s):
         parsed = parse_json_output(stdout)
         if parsed is not None:
             status = str(parsed.get("status", "SUCCESS")).upper()
-            response = parsed.get("response") or ""
+            raw_resp = parsed.get("response")
+            if isinstance(raw_resp, str):
+                response = raw_resp
+            elif isinstance(raw_resp, (dict, list)):
+                response = extract_text({"response": raw_resp}) or ""
+            elif raw_resp is None:
+                response = ""
+            else:
+                response = str(raw_resp)
             ok = status not in ("ERROR", "CANCELED", "CANCELLED",
                                 "INTERRUPTED", "INVALID") and bool(response.strip())
             err = None if ok else (classify_error(stderr, stdout)
@@ -328,20 +353,24 @@ def run_agy(agy, prompt, cwd, mode, model, conversation, timeout_s):
                 "usage": parsed.get("usage"), "exit_code": code,
                 "source": "json", "error": err, "stderr_tail": tail(stderr),
             }
-        # No JSON: maybe an old build with the empty-stdout bug.
-        text, conv_id = transcript_fallback(start, before_snapshot=before_snap, conversation=conversation)
-        if text:
-            return {
-                "ok": True, "status": "SUCCESS", "response": text,
-                "conversation_id": conv_id or conversation, "usage": None,
-                "exit_code": code, "source": "transcript", "error": None,
-                "stderr_tail": tail(stderr),
-            }
-        hint = classify_error(stderr, stdout)
-        if attempt == 0 and hint and hint.startswith("flags:"):
+        # Only inspect stdout for CLI errors when exit code is non-zero; on exit 0,
+        # stdout may contain a valid plain-text response mentioning error keywords.
+        stderr_hint = classify_error(stderr, "")
+        hint = classify_error(stderr, stdout) if code != 0 else stderr_hint
+        if attempt == 0 and code != 0 and hint and hint.startswith("flags:"):
             continue  # retry with minimal flags
+        # No JSON: maybe an old build with the empty-stdout bug (exits 0 without classified stderr errors).
+        if code == 0 and not stderr_hint:
+            text, conv_id = transcript_fallback(start, before_snapshot=before_snap, conversation=conversation)
+            if text:
+                return {
+                    "ok": True, "status": "SUCCESS", "response": text,
+                    "conversation_id": conv_id or conversation, "usage": None,
+                    "exit_code": code, "source": "transcript", "error": None,
+                    "stderr_tail": tail(stderr),
+                }
         plain = stdout.strip()
-        if plain and code == 0:
+        if plain and code == 0 and not stderr_hint:
             # Old build printed plain text (minimal-flags path).
             return {
                 "ok": True, "status": "SUCCESS", "response": plain,
@@ -398,6 +427,11 @@ def main():
 
     if args.check:
         do_check()
+
+    if args.timeout < 1:
+        emit({"ok": False, "status": "ERROR", "response": "",
+              "conversation_id": None, "usage": None, "exit_code": -1,
+              "source": "none", "error": "--timeout must be >= 1.", "stderr_tail": ""}, 1)
 
     if not args.cwd:
         emit({"ok": False, "status": "ERROR", "response": "",

@@ -5,8 +5,10 @@ set -euo pipefail
 umask 077
 
 # 既存 agy セッション内から手動実行した際のプロキシ衝突を防止
-for var in $(env | awk -F= '/^(ANTIGRAVITY_|RPC_PROXY_)/ {print $1}'); do
-  unset "$var"
+for var in "${!ANTIGRAVITY_@}" "${!RPC_PROXY_@}"; do
+  if [ -n "$var" ]; then
+    unset "$var"
+  fi
 done
 
 # 2. 非対話シェル対策（macOS・Linux 両対応で $HOME 基準に解決）
@@ -31,9 +33,13 @@ LAST_3LINES_FILE="$DATA_DIR/last_3lines.txt"
 LOCK_DIR="/tmp/school_sync_$(id -u).lock"
 CURRENT_STAGE="init"
 
-PYTHON_BIN="$(command -v python3 || true)"
-if [ -x /usr/local/bin/python3 ]; then
-  PYTHON_BIN="/usr/local/bin/python3"
+if [ -z "${PYTHON_BIN:-}" ]; then
+  PYTHON_BIN="$(command -v python3 || true)"
+  if [ -x /opt/homebrew/bin/python3 ]; then
+    PYTHON_BIN="/opt/homebrew/bin/python3"
+  elif [ -x /usr/local/bin/python3 ]; then
+    PYTHON_BIN="/usr/local/bin/python3"
+  fi
 fi
 if [ -z "$PYTHON_BIN" ]; then
   echo "ERROR: 実行失敗（自宅確認が必要 / stage=init rc=1）"
@@ -55,7 +61,10 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     echo "BUSY: すでに別の収集処理が実行中です。"
     exit 0
   fi
-  rm -rf "$LOCK_DIR"
+  STALE_LOCK="${LOCK_DIR}.stale.$$"
+  if mv "$LOCK_DIR" "$STALE_LOCK" 2>/dev/null; then
+    rm -rf "$STALE_LOCK" 2>/dev/null || true
+  fi
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     echo "BUSY: すでに別の収集処理が実行中です。"
     exit 0
@@ -66,6 +75,7 @@ echo "$$" > "$LOCK_DIR/pid"
 # 呼び出し元の標準出力を FD 3 に退避し、以降の全出力を logs/latest.log へ隔離
 exec 3>&1
 exec > "$LATEST_LOG" 2>&1
+chmod 600 "$LATEST_LOG" 2>/dev/null || true
 
 rotate_error_logs() {
   local keep=5
@@ -135,19 +145,26 @@ if [ "${WAIT_NETWORK_SEC:-0}" -gt 0 ] 2>/dev/null && command -v curl >/dev/null 
   fi
 fi
 
+TIMEOUT_CMD=()
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_CMD=(timeout -k 30 1800)
+elif command -v gtimeout >/dev/null 2>&1; then
+  TIMEOUT_CMD=(gtimeout -k 30 1800)
+fi
+
 # 第1段: .env を読んで情報抽出のみ実施（ID/PWをLLMに渡さない）
 CURRENT_STAGE="fetch"
-if command -v timeout >/dev/null 2>&1; then
-  timeout -k 30 1800 node "$BASE_DIR/fetch_school.js" 3>&-
+if [ "${#TIMEOUT_CMD[@]}" -gt 0 ]; then
+  "${TIMEOUT_CMD[@]}" node "$BASE_DIR/fetch_school.js" 3>&-
 else
   node "$BASE_DIR/fetch_school.js" 3>&-
 fi
 
 # 第2段: 3状態判定・前処理・単一ターンAI・カレンダー同期（認証検査・3行生成は内部で完結）
 CURRENT_STAGE="stage2"
-if command -v timeout >/dev/null 2>&1; then
+if [ "${#TIMEOUT_CMD[@]}" -gt 0 ]; then
   REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" LAST_3LINES_FILE="$LAST_3LINES_FILE" \
-    timeout -k 30 1800 bash scripts/run_stage2_optimized.sh 3>&-
+    "${TIMEOUT_CMD[@]}" bash scripts/run_stage2_optimized.sh 3>&-
 else
   REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" LAST_3LINES_FILE="$LAST_3LINES_FILE" \
     bash scripts/run_stage2_optimized.sh 3>&-
@@ -156,15 +173,10 @@ fi
 CURRENT_STAGE="done"
 echo "=== 実行完了: $(date '+%Y-%m-%d %H:%M:%S') ==="
 
-# 3行サマリー専用ファイル（stderr混入なし）を優先して FD 3 へ返す
+# 3行サマリー専用ファイル（stderr混入なし）のみを FD 3 へ返す（latest.log の生出力は露出させない）
 if [ -s "$LAST_3LINES_FILE" ]; then
   chmod 600 "$LAST_3LINES_FILE" 2>/dev/null || true
   head -n 3 "$LAST_3LINES_FILE" >&3
 else
-  RESULT="$(grep -vE '^[[:space:]]*$|^```|^=== 実行完了:' "$LATEST_LOG" | tail -n 3 || true)"
-  if [ -n "$RESULT" ]; then
-    printf '%s\n' "$RESULT" >&3
-  else
-    echo "SUCCESS: 完了しましたが要約行が取得できませんでした（logs/latest.logを確認）" >&3
-  fi
+  echo "SUCCESS: 完了しましたが要約行が取得できませんでした（logs/latest.logを確認）" >&3
 fi

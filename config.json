@@ -20,6 +20,7 @@
   "colors": {
     "classi_assignment": "11",
     "loilo_assignment": "6",
+    "overdue_assignment": "11",
     "school_event": "2",
     "morning_summary": "9",
     "auth_alert": "11"

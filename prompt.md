@@ -14,7 +14,7 @@
 7. `assignments` の `subject` には教科名（例：`"数学Ⅰ"`、`"英語"`）を抽出し、不明なら `null` にしてください（Classiのセクション名を入れないでください）。
 8. URL・`external_id`・`source`・`[OCR要確認]` プレフィックスは後段が自動結合するため出力不要です。
 9. 分類基準：
-  - `assignments`: 提出物・課題・ワーク・アンケート・Webテスト（`subject`, `title`, `due_date`, `due_time`, `note`）
+  - `assignments`: 提出物・課題・ワーク・アンケート・Webテスト（`subject`, `title`, `due_date`, `due_time`, `note`）。締切日が不明な場合は `due_date` を `null` にしてください。
   - `events`: 日時確定のテスト・行事・持ち物・時間割変更・補習（`category`: `"行事"|"テスト"|"持ち物"|"時間割変更"|"補習"|"学校情報"`, `title`, `date`, `end_date`, `start_time`, `end_time`, `period`, `note`）
   - `notices`: 日付未確定だが重要な連絡のみ（雑談・挨拶は除外。`title`, `note`）
 

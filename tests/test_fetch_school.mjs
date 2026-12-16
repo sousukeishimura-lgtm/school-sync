@@ -54,6 +54,8 @@ const {
   isLoiLoLoginUrl,
   shouldIgnoreHttpsErrors,
   startLocalProxyRelay,
+  computeContentHash,
+  fetchLoilo,
 } = require('../fetch_school.js');
 
 test('cleanClassiText strips footer and copyright boilerplate', () => {
@@ -1364,5 +1366,233 @@ test('loadSyncWindowPastDays reads config.json sync_window_past_days with safe f
     assert.equal(loadSyncWindowPastDays(path.join(tmpDir, 'missing.json')), 14);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('audit-fix: timeline date validation rejects explicit past year, invalid calendar dates, and supports full-width parens', () => {
+  const now = new Date('2026-12-15T07:00:00+09:00');
+  // Explicit 2025 year must NOT be treated as 2026
+  assert.equal(isRecentTimelineEntry('2025年12月14日(日) 10:00', now, 10), false);
+  assert.equal(isRecentTimelineEntry('2026年12月14日(月) 10:00', now, 10), true);
+  // Invalid calendar dates must NOT silently roll over
+  assert.equal(isRecentTimelineEntry('2月30日', new Date('2026-03-03T07:00:00+09:00'), 10), false);
+  assert.equal(parseTimelineDateMs('2月30日 10:00', new Date('2026-03-03T07:00:00+09:00')), 0);
+  assert.equal(parseTimelineDateMs('12月14日 25:99', now), 0);
+  // Full-width weekday parentheses in timeline dates and active boxes
+  const msFull = parseTimelineDateMs('12月14日（月） 09:30', now);
+  const msHalf = parseTimelineDateMs('12月14日(月) 09:30', now);
+  assert.equal(msFull, msHalf);
+  assert.ok(msFull > 0);
+  assert.deepEqual(parseLoiLoActiveBoxes('募集中\n課題A\n12月18日（金） 22:00'), [
+    { title: '課題A', deadline_text: '12月18日（金） 22:00' },
+  ]);
+});
+
+test('audit-fix: computeContentHash ignores volatile read/unread/comment counts and ocr_stats', () => {
+  const baseClassi = { status: 'ok', sections: { group2_feed: { text: '重要連絡\n見ました\n既読\n12\n30\n未読: 3件\n5件のコメント\n閲覧数 42' } } };
+  const changedNoise = { status: 'ok', sections: { group2_feed: { text: '重要連絡\n見ました\n既読\n28\n35\n未読：0件\n9件のコメント\n閲覧数 99' } } };
+  const loilo1 = { status: 'ok', active_submissions: [], ocr_stats: { processed: 1 } };
+  const loilo2 = { status: 'ok', active_submissions: [], ocr_stats: { processed: 9 } };
+  assert.equal(computeContentHash(baseClassi, loilo1), computeContentHash(changedNoise, loilo2));
+
+  const realChange = { status: 'ok', sections: { group2_feed: { text: '新しい重要連絡\n見ました\n既読\n12\n30' } } };
+  assert.notEqual(computeContentHash(baseClassi, loilo1), computeContentHash(realChange, loilo1));
+});
+
+test('audit-fix: escapeOcrBoundaryTags handles slash-attrs, maskOcrPii masks 050, sanitizeBrowserEnv strips generic tokens', () => {
+  assert.equal(escapeOcrBoundaryTags('<ocr_text/x>hi</ocr_text/>').includes('<ocr_text'), false);
+  assert.equal(escapeOcrBoundaryTags('<card_text/x>hi</card_text/>').includes('card_text>'), false);
+  assert.equal(maskOcrPii('IP電話 05012345678'), 'IP電話 [TEL]');
+  const clean = sanitizeBrowserEnv({
+    PATH: '/usr/bin',
+    GITHUB_TOKEN: 'ghp_secret',
+    GEMINI_API_KEY: 'AIza_secret',
+    CUSTOM_SECRET: 's3cr3t',
+    SAFE_VAR: 'ok',
+  });
+  assert.equal(clean.GITHUB_TOKEN, undefined);
+  assert.equal(clean.GEMINI_API_KEY, undefined);
+  assert.equal(clean.CUSTOM_SECRET, undefined);
+  assert.equal(clean.PATH, '/usr/bin');
+  assert.equal(clean.SAFE_VAR, 'ok');
+});
+
+test('audit-fix: fetchLoilo detaches request/response listeners on early auth_required exit', async () => {
+  const listeners = { request: new Set(), response: new Set() };
+  const fakePage = {
+    on(ev, fn) { if (listeners[ev]) listeners[ev].add(fn); },
+    off(ev, fn) { if (listeners[ev]) listeners[ev].delete(fn); },
+    async goto() {},
+    async waitForLoadState() {},
+    url() { return 'https://loilonote.app/login'; },
+    async title() { return 'Login'; },
+    async evaluate() {
+      return { url: 'https://loilonote.app/login', title: 'Login', inputs: [], hasCaptcha: false, has2fa: false };
+    },
+  };
+  const fakeContext = { async storageState() {} };
+  const res = await fetchLoilo(fakePage, fakeContext, { loiloId: '', loiloPass: '' }, { smokeOnly: false });
+  assert.equal(res.status, 'auth_required');
+  assert.equal(listeners.request.size, 0);
+  assert.equal(listeners.response.size, 0);
+});
+
+test('review-fix: computeContentHash handles newline-separated volatile counts and extractLoiLoMainArea handles adjacent markers', () => {
+  const c1 = { status: 'ok', sections: { group2_feed: { text: '連絡\n既読\n12人\n未読\n3件\n閲覧数\n42' } } };
+  const c2 = { status: 'ok', sections: { group2_feed: { text: '連絡\n既読\n99人\n未読\n0件\n閲覧数\n88' } } };
+  assert.equal(computeContentHash(c1, { status: 'ok' }), computeContentHash(c2, { status: 'ok' }));
+
+  const text = 'サイドバー\nタイムライン\n提出箱\n提出箱一覧\n募集中\n数学ワーク\n12月18日 23:59';
+  const main = extractLoiLoMainArea(text);
+  assert.equal(main.startsWith('募集中\n数学ワーク'), true);
+});
+
+test('review-fix: startLocalProxyRelay SNI handling for IP/domain TLS proxy and in-process CONNECT/HTTP relay', async () => {
+  const cjsHttp = require('http');
+  const cjsHttps = require('https');
+  const cjsNet = require('net');
+  const cjsTls = require('tls');
+  const { EventEmitter } = require('events');
+  const { PassThrough } = require('stream');
+
+  const origCreateServer = cjsHttp.createServer;
+  const origTlsConnect = cjsTls.connect;
+  const origHttpsRequest = cjsHttps.request;
+  const origNetConnect = cjsNet.connect;
+  const capturedServers = [];
+  const tlsCalls = [];
+  const httpsReqCalls = [];
+
+  cjsHttp.createServer = function patchedCreateServer(...args) {
+    const s = origCreateServer.apply(this, args);
+    capturedServers.push(s);
+    return s;
+  };
+  cjsTls.connect = (opts) => {
+    tlsCalls.push(opts);
+    const sock = new PassThrough();
+    sock.setTimeout = () => sock;
+    process.nextTick(() => sock.emit('secureConnect'));
+    return sock;
+  };
+  cjsHttps.request = (opts, cb) => {
+    httpsReqCalls.push(opts);
+    const reqStream = new PassThrough();
+    reqStream.setTimeout = () => reqStream;
+    process.nextTick(() => {
+      const resStream = new PassThrough();
+      resStream.statusCode = 200;
+      resStream.headers = { 'content-type': 'text/plain' };
+      cb(resStream);
+      resStream.end('ok-https-proxy');
+    });
+    return reqStream;
+  };
+
+  let relayIp = null;
+  let relayDom = null;
+  try {
+    // 1. IP-literal HTTPS proxy: CONNECT omits servername; HTTP sets servername="" (not target Host)
+    relayIp = await startLocalProxyRelay({
+      server: 'https://127.0.0.1:8443',
+      username: 'u',
+      password: 'p',
+    });
+    const srvIp = capturedServers[capturedServers.length - 1];
+    const clientSock = new PassThrough();
+    srvIp.emit('connect', { url: 'platform.classi.jp:443' }, clientSock, Buffer.from('HEAD'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(tlsCalls.length, 1);
+    assert.equal('servername' in tlsCalls[0], false);
+    clientSock.destroy();
+
+    const fakeReq = new PassThrough();
+    fakeReq.method = 'GET';
+    fakeReq.url = 'http://example.com/path';
+    fakeReq.headers = { host: 'example.com' };
+    const fakeRes = new PassThrough();
+    fakeRes.writeHead = () => {};
+    srvIp.emit('request', fakeReq, fakeRes);
+    fakeReq.end();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(httpsReqCalls[0].servername, '');
+    assert.match(httpsReqCalls[0].headers['proxy-authorization'], /^Basic /);
+
+    // 2. Domain HTTPS proxy: CONNECT and HTTP both set servername=proxy.corp.local
+    relayDom = await startLocalProxyRelay({
+      server: 'https://proxy.corp.local:8443',
+      username: 'u',
+      password: 'p',
+    });
+    const srvDom = capturedServers[capturedServers.length - 1];
+    const fakeReq2 = new PassThrough();
+    fakeReq2.method = 'GET';
+    fakeReq2.url = 'http://example.com/path';
+    fakeReq2.headers = { host: 'example.com' };
+    const fakeRes2 = new PassThrough();
+    fakeRes2.writeHead = () => {};
+    srvDom.emit('request', fakeReq2, fakeRes2);
+    fakeReq2.end();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(httpsReqCalls[1].servername, 'proxy.corp.local');
+
+    // 3. In-process CONNECT 200 tunneling with head + remainder over mocked net.connect
+    let upstreamCaptured = Buffer.alloc(0);
+    let upstreamSockRef = null;
+    cjsNet.connect = () => {
+      const s = new EventEmitter();
+      s.destroyed = false;
+      s.setTimeout = () => s;
+      s.write = (buf) => {
+        upstreamCaptured = Buffer.concat([upstreamCaptured, Buffer.from(buf)]);
+        return true;
+      };
+      s.pipe = (dest) => {
+        s.on('data', (d) => dest.write(d));
+        return dest;
+      };
+      s.destroy = () => {
+        s.destroyed = true;
+        s.emit('close');
+      };
+      s.end = () => {
+        s.emit('end');
+      };
+      upstreamSockRef = s;
+      process.nextTick(() => {
+        s.emit('connect');
+        s.emit('data', Buffer.from('HTTP/1.1 200 Connection Established\r\n\r\nREM_DATA'));
+      });
+      return s;
+    };
+    const relayPlain = await startLocalProxyRelay({
+      server: 'http://proxy.local:8080',
+      username: 'alice',
+      password: 'secret',
+    });
+    try {
+      const srvPlain = capturedServers[capturedServers.length - 1];
+      let clientGot = Buffer.alloc(0);
+      const clientSock2 = new PassThrough();
+      clientSock2.on('data', (c) => {
+        clientGot = Buffer.concat([clientGot, c]);
+      });
+      srvPlain.emit('connect', { url: 'platform.classi.jp:443' }, clientSock2, Buffer.from('INIT_HEAD'));
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(clientGot.toString('utf8').startsWith('HTTP/1.1 200 Connection Established\r\n\r\nREM_DATA'), true);
+      assert.equal(upstreamCaptured.toString('utf8').includes('INIT_HEAD'), true);
+      assert.equal(upstreamCaptured.toString('utf8').includes('Proxy-Authorization: Basic '), true);
+      upstreamSockRef.destroy();
+      clientSock2.destroy();
+    } finally {
+      await relayPlain.close();
+    }
+  } finally {
+    cjsHttp.createServer = origCreateServer;
+    cjsTls.connect = origTlsConnect;
+    cjsHttps.request = origHttpsRequest;
+    cjsNet.connect = origNetConnect;
+    if (relayIp) await relayIp.close();
+    if (relayDom) await relayDom.close();
   }
 });

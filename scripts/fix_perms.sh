@@ -11,8 +11,13 @@ if [ -f "$REPO_DIR/.env" ]; then
 fi
 if [ -d "$REPO_DIR/data" ]; then
   chmod 700 "$REPO_DIR/data"
+  find "$REPO_DIR/data" -maxdepth 1 -type f -exec chmod 600 {} +
+  if [ -d "$REPO_DIR/data/ocr_lang_cache" ]; then
+    chmod 700 "$REPO_DIR/data/ocr_lang_cache"
+  fi
 fi
 if [ -d "$REPO_DIR/logs" ]; then
   chmod 700 "$REPO_DIR/logs"
+  find "$REPO_DIR/logs" -maxdepth 1 -type f -exec chmod 600 {} +
 fi
 echo "OK: permissions restored"

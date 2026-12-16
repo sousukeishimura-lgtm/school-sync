@@ -8,17 +8,17 @@ Classi・ロイロノートから課題・行事・お知らせを巡回し、Go
 - `fetch_school.js`: Playwright による 0 トークン巡回・ローカル OCR（`data/raw_scrape.json`, `data/school_raw.txt` を出力）
 - `pre_processor.py`: 3 状態判定（`noop` / `summary_only` / `needs_prepare`）、構造化バイパス、アイテム単位キャッシュ、AI 入出力の統合
 - `scripts/run_stage2_optimized.sh`: 3 状態判定・前処理・単一ターン AI JSON 変換・カレンダー同期・3 行サマリー出力を制御
-- `sync_planner.py`: 統一ウィンドウ・安定 ID・ドリフト検知・曖昧一致マージ・課題の 3 日前告知（`assignment_notice_days_before: 3`）・`--execute-plan` によるリトライ付き同期実行
+- `sync_planner.py`: 統一ウィンドウ・安定 ID・ドリフト検知・曖昧一致マージ・課題の 3 日前告知（`assignment_notice_days_before: 3`）・遅れ繰り越し（`assignment_overdue_carryover: true`）・`--execute-plan` によるリトライ付き同期実行
 - `prompt.md`: パイプライン内部 AI 用の最小権限・単一ターン JSON 変換プロンプト
 - `run_daily.sh`: `fetch_school.js` → `scripts/run_stage2_optimized.sh` を順に実行し、3 行サマリーのみを標準出力へ返すエントリポイント
 - `scripts/diagnose_safe.sh`: 秘密情報や学校本文（PII）を一切出力しない安全な状態診断スクリプト
-- `scripts/fix_perms.sh`: スクリプト実行権限（700）および `.env`（600）・`data/`・`logs/`（700）の権限復元スクリプト
+- `scripts/fix_perms.sh`: スクリプト実行権限（700）および `.env`・`data/`・`logs/` 配下ファイル（600）／ディレクトリ（700）の権限復元スクリプト
 - `vm-ops/`: Muse VM 運用補助スクリプトの Git 管理・テスト対象（`ensure-keyring.sh`, `proxy-connect.py`, `agy_bridge.py`）
 
 ## トークン最適化（3 状態）とモデル分担
 - **3 状態判定 (`pre_processor.py check-state`)**:
-  - `noop`: 取得内容に変化がなく朝のまとめ対象日も同一 → AI・カレンダー API を呼ばず 0 トークン終了
-  - `summary_only`: 取得内容に変化はないが朝のまとめ対象日が更新された → AI を呼ばず朝のまとめのみ再同期
+  - `noop`: 取得内容に変化がなく `run_date`・朝のまとめ対象日も同一 → AI・カレンダー API を呼ばず 0 トークン終了
+  - `summary_only`: 取得内容に変化はないが `run_date` または朝のまとめ対象日が更新された → AI を呼ばず朝のまとめ・遅れ繰り越しのみ再同期（`collected.json` 破損時は `prepare` へ自動フォールバック）
   - `needs_prepare`: 新規・更新項目あり → 構造化バイパスとアイテムキャッシュを通過した未解析項目のみ単一ターンで AI 変換
 - **モデル分担**:
   - VM での開発・調査・PR 作成の委任（`agy_bridge.py`）は原則 `gemini-4-neon-medium`

@@ -1509,6 +1509,561 @@ class TestSyncPlanner(unittest.TestCase):
         # Repo config.json explicitly declares assignment_overdue_carryover: true
         repo_cfg = json.loads((PROJECT_ROOT / "config.json").read_text(encoding="utf-8"))
         self.assertIs(repo_cfg.get("assignment_overdue_carryover"), True)
+        self.assertEqual(repo_cfg.get("colors", {}).get("overdue_assignment"), "11")
+
+    def test_audit_fix_container_url_does_not_reuse_claimed_overdue_or_notice_for_submitted_item(self) -> None:
+        container_url = "https://platform.classi.jp/group2/2282567"
+        url_id = sync_planner.extract_url_stable_id(container_url)
+        existing = [
+            {
+                "id": "evt-ov-a",
+                "summary": "[遅れ][Classi課題] 国語: 課題A（2026-12-10締切）",
+                "description": f"取得元: Classi\n\n[school-sync-id: classi:assignment-overdue:{url_id}]\n[school-sync-hash: oldhash1]",
+                "start": {"date": "2026-12-14"},
+                "end": {"date": "2026-12-15"},
+            },
+            {
+                "id": "evt-nt-a",
+                "summary": "[告知・3日前][Classi課題] 国語: 課題C（2026-12-20締切）",
+                "description": f"取得元: Classi\n\n[school-sync-id: classi:assignment-notice:{url_id}]\n[school-sync-hash: oldhash2]",
+                "start": {"date": "2026-12-17"},
+                "end": {"date": "2026-12-18"},
+            },
+        ]
+        collected = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "classi", "external_id": "", "subject": "国語", "title": "課題A",
+                    "due_date": "2026-12-10", "submitted": False, "url": container_url,
+                },
+                {
+                    # Submitted overdue item sharing same container URL must NOT create a spurious [提出済][遅れ]
+                    "source": "classi", "external_id": "", "subject": "英語", "title": "課題B",
+                    "due_date": "2026-12-11", "submitted": True, "url": container_url,
+                },
+                {
+                    "source": "classi", "external_id": "", "subject": "国語", "title": "課題C",
+                    "due_date": "2026-12-20", "submitted": False, "url": container_url,
+                },
+                {
+                    # Submitted future item sharing same container URL must NOT create a spurious notice
+                    "source": "classi", "external_id": "", "subject": "英語", "title": "課題D",
+                    "due_date": "2026-12-21", "submitted": True, "url": container_url,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
+        ov_acts = [a for a in plan["actions"] if ":assignment-overdue:" in a["sync_id"]]
+        self.assertEqual(len(ov_acts), 1)
+        self.assertIn("課題A", ov_acts[0]["summary"])
+        nt_acts = [a for a in plan["actions"] if ":assignment-notice:" in a["sync_id"]]
+        self.assertEqual(len(nt_acts), 1)
+        self.assertIn("課題C", nt_acts[0]["summary"])
+
+    def test_audit_fix_execute_plan_retries_rc0_json_error_and_ignores_delete_word_in_summary(self) -> None:
+        from types import SimpleNamespace
+
+        attempts = {"n": 0}
+
+        def runner_json_err(argv):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout='{"error":{"code":429,"message":"Rate Limit Exceeded"}}',
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout='{"id":"ok-1"}', stderr="")
+
+        plan = {
+            "actions": [
+                {"action": "create", "sync_id": "s1", "commands": [["hatch_gws_cli", "calendar", "events", "insert", "--json", "{}"]]},
+            ]
+        }
+        rep = sync_planner.execute_sync_plan(plan, runner=runner_json_err, sleep_fn=lambda _: None)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["retries"], 1)
+        self.assertEqual(attempts["n"], 2)
+
+        # Create command whose summary happens to be "delete" must NOT be treated as a delete command
+        self.assertFalse(sync_planner._is_delete_command("create", ["gcalendar", "mutate", "create", "--summary", "delete"]))
+        self.assertTrue(sync_planner._is_delete_command("replace", ["gcalendar", "mutate", "delete", "evt-1"]))
+        self.assertTrue(sync_planner._is_delete_command("replace", ["/opt/hatch/bin/hatch_gws_cli", "calendar", "events", "delete", "--params", "{}"]))
+
+    def test_audit_fix_notice_fuzzy_matches_across_1day_deadline_shift_and_morning_summary_formatting(self) -> None:
+        # 1. Notice with shifted deadline (+/-1d) and slight title variation still fuzzy-matches despite （YYYY-MM-DD締切）
+        existing = [
+            {
+                "id": "ev-nt-shift",
+                "summary": "[告知・3日前][Classi課題] 英語: 単語テスト範囲（2026-12-20締切）",
+                "description": "取得元: Classi\n\n[school-sync-id: classi:assignment-notice:aaaaaaaaaaaa]\n[school-sync-hash: oldh]",
+                "start": {"date": "2026-12-17"},
+                "end": {"date": "2026-12-18"},
+            },
+            {
+                "id": "ev-cancelled",
+                "status": "cancelled",
+                "summary": "[行事] キャンセル済",
+                "description": "[school-sync-id: classi:event:cancel-1:2026-12-20]\n[school-sync-hash: h]",
+                "start": {"date": "2026-12-20"},
+                "end": {"date": "2026-12-21"},
+            },
+        ]
+        collected = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "classi",
+                    "subject": "英語",
+                    "title": "[Classi課題] 英語: 単語テスト範囲プリント",
+                    "due_date": "2026-12-21",  # shifted +1 day -> notice 12-18
+                    "submitted": False,
+                },
+                # Duplicate assignment should not appear twice in morning summary digest
+                {
+                    "source": "classi",
+                    "subject": "英語",
+                    "title": "[Classi課題] 英語: 単語テスト範囲プリント",
+                    "due_date": "2026-12-21",
+                    "submitted": False,
+                },
+            ],
+            "events": [
+                {"source": "classi", "external_id": "cancel-1", "category": "行事", "title": "キャンセル済", "date": "2026-12-20"}
+            ],
+            "notices": [
+                {"source": "classi_group2_feed", "title": "重要連絡", "posted_date": "2026-12-14", "summary": "詳細"}
+            ],
+        }
+        plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
+        nt_acts = [a for a in plan["actions"] if ":assignment-notice:" in a["sync_id"]]
+        self.assertEqual(len(nt_acts), 1)
+        self.assertEqual(nt_acts[0]["action"], "replace")
+        self.assertEqual(nt_acts[0]["old_event_id"], "ev-nt-shift")
+        # Cancelled existing event must be recreated, not updated/skipped
+        cancel_acts = [a for a in plan["actions"] if a["sync_id"] == "classi:event:cancel-1:2026-12-20"]
+        self.assertEqual(cancel_acts[0]["action"], "create")
+
+        # Morning summary uses [Classi] (not [classi_group2_feed]), cleans redundant prefix, and deduplicates assignments
+        desired = sync_planner.build_desired_events(collected, SAMPLE_CONFIG)
+        ms = [e for e in desired if e["kind"] == "summary"][0]
+        self.assertIn("■ 未提出課題 (1件)", ms["description"])
+        self.assertIn("- [Classi] 英語 / 単語テスト範囲プリント", ms["description"])
+        self.assertNotIn("[Classi課題]", ms["description"])
+        self.assertIn("- [Classi] (2026-12-14) 重要連絡: 詳細", ms["description"])
+        self.assertNotIn("[classi_group2_feed]", ms["description"])
+
+    def test_audit_fix_check_unchanged_detects_run_date_change_after_evening_rollover(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "raw_scrape.json").write_text(
+                json.dumps({"content_hash": "h-ev", "classi": {"status": "ok"}, "loilo": {"status": "ok"}}),
+                encoding="utf-8",
+            )
+            t_eve = dt.datetime(2026, 12, 15, 21, 30, tzinfo=sync_planner.JST)
+            rec = sync_planner.record_synced_state(d, SAMPLE_CONFIG, now_jst=t_eve)
+            self.assertEqual(rec["run_date"], "2026-12-15")
+            self.assertEqual(rec["summary_date"], "2026-12-16")
+            t_next_morn = dt.datetime(2026, 12, 16, 7, 0, tzinfo=sync_planner.JST)
+            chk = sync_planner.check_unchanged_scrape(d, SAMPLE_CONFIG, now_jst=t_next_morn)
+            self.assertFalse(chk["unchanged"])
+
+    def test_review_fix_same_day_timed_events_container_url_shift_nonstring_due_time_and_stderr_log(self) -> None:
+        # 1. Two same-day same-title timed events without external_id are BOTH preserved
+        col_timed = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [],
+            "events": [
+                {"source": "classi", "category": "補習", "title": "英語補習", "date": "2026-12-21", "start_time": "09:00", "end_time": "10:00"},
+                {"source": "classi", "category": "補習", "title": "英語補習", "date": "2026-12-21", "start_time": "15:00", "end_time": "16:00"},
+            ],
+            "notices": [],
+        }
+        desired_timed = [e for e in sync_planner.build_desired_events(col_timed, SAMPLE_CONFIG) if e["kind"] == "event"]
+        self.assertEqual(len(desired_timed), 2)
+        self.assertEqual({e["start"] for e in desired_timed}, {"2026-12-21T09:00:00+09:00", "2026-12-21T15:00:00+09:00"})
+
+        # 2. Container-URL timed events stay idempotent (all skip) even when input order reverses
+        url = "https://platform.classi.jp/api/group2/999"
+        col_u1 = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [],
+            "events": [
+                {"source": "classi", "url": url, "category": "補習", "title": "英語補習", "date": "2026-12-21", "start_time": "09:00", "end_time": "10:00"},
+                {"source": "classi", "url": url, "category": "補習", "title": "英語補習", "date": "2026-12-21", "start_time": "15:00", "end_time": "16:00"},
+            ],
+            "notices": [],
+        }
+        des_u1 = [e for e in sync_planner.build_desired_events(col_u1, SAMPLE_CONFIG) if e["kind"] == "event"]
+        existing_u1 = [
+            {
+                "id": f"ev-t-{i}",
+                "summary": e["summary"],
+                "description": e["description"],
+                "start": {"dateTime": e["start"]},
+                "end": {"dateTime": e["end"]},
+                "colorId": e["color_id"],
+            }
+            for i, e in enumerate(des_u1)
+        ]
+        col_u2 = dict(col_u1, events=list(reversed(col_u1["events"])))
+        plan_rev = sync_planner.compute_sync_plan(col_u2, existing_u1, SAMPLE_CONFIG)
+        ev_acts = [a for a in plan_rev["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(ev_acts), 2)
+        self.assertTrue(all(a["action"] == "skip" for a in ev_acts), msg=ev_acts)
+
+        # 3. Container-URL 3-assignment post: +2d due shift on 2nd item emits replace (no duplicate),
+        #    submitted transition on 3rd emits update, unchanged 1st emits skip.
+        post_url = "https://platform.classi.jp/api/group2/555"
+        col_d1 = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {"source": "classi", "url": post_url, "subject": "国語", "title": "古文ワーク", "due_date": "2026-12-20", "submitted": False},
+                {"source": "classi", "url": post_url, "subject": "数学Ⅰ", "title": "演習プリントA", "due_date": "2026-12-21", "submitted": False},
+                {"source": "classi", "url": post_url, "subject": "英語", "title": "単語帳テスト", "due_date": "2026-12-22", "submitted": False},
+            ],
+            "events": [],
+            "notices": [],
+        }
+        des_d1 = [e for e in sync_planner.build_desired_events(col_d1, SAMPLE_CONFIG) if e["kind"] != "summary"]
+        existing_d1 = [
+            {
+                "id": f"ev-c-{i}",
+                "summary": e["summary"],
+                "description": e["description"],
+                "start": {"date": e["start"]} if e["all_day"] else {"dateTime": e["start"]},
+                "end": {"date": e["end"]} if e["all_day"] else {"dateTime": e["end"]},
+                "colorId": e["color_id"],
+            }
+            for i, e in enumerate(des_d1)
+        ]
+        col_d2 = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {"source": "classi", "url": post_url, "subject": "英語", "title": "単語帳テスト", "due_date": "2026-12-22", "submitted": True},
+                {"source": "classi", "url": post_url, "subject": "数学Ⅰ", "title": "演習プリントA", "due_date": "2026-12-23", "submitted": False},
+                {"source": "classi", "url": post_url, "subject": "国語", "title": "古文ワーク", "due_date": "2026-12-20", "submitted": False},
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan_d2 = sync_planner.compute_sync_plan(col_d2, existing_d1, SAMPLE_CONFIG)
+        non_sum = [a for a in plan_d2["actions"] if not a["sync_id"].startswith("daily-summary:")]
+        act_counts = {k: sum(1 for a in non_sum if a["action"] == k) for k in ("create", "update", "replace", "skip")}
+        self.assertEqual(act_counts, {"create": 0, "update": 2, "replace": 2, "skip": 2}, msg=non_sum)
+
+        # 4. Non-string due_time does not crash morning summary sort
+        col_int_time = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {"source": "classi", "subject": "英語", "title": "A", "due_date": "2026-12-18", "due_time": 1700},
+                {"source": "classi", "subject": "数学", "title": "B", "due_date": "2026-12-18", "due_time": "09:00"},
+            ],
+            "events": [],
+            "notices": [],
+        }
+        ms_int = [e for e in sync_planner.build_desired_events(col_int_time, SAMPLE_CONFIG) if e["kind"] == "summary"]
+        self.assertEqual(len(ms_int), 1)
+
+        # 5. execute_sync_plan logs rc=0 non-retryable JSON error to stderr
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            rep = sync_planner.execute_sync_plan(
+                {"actions": [{"action": "create", "sync_id": "s1", "commands": [["hatch_gws_cli", "calendar", "events", "insert"]]}]},
+                runner=lambda cmd: SimpleNamespace(returncode=0, stdout='{"error":{"code":400,"message":"Bad Request"}}', stderr=""),
+                sleep_fn=lambda _: None,
+            )
+        self.assertFalse(rep["ok"])
+        self.assertIn("Bad Request", buf.getvalue())
+
+    def test_final_fix_idless_timed_events_reversed_order_and_single_remaining(self) -> None:
+        # 1. ID-less same-day same-title timed events (09:00 and 15:00):
+        #    Run 1 creates both; Run 2 in reversed order and Run 3 with only 15:00 remaining
+        #    must all skip without hijacking/thrashing 09:00.
+        ev_09 = {
+            "source": "classi",
+            "category": "補習",
+            "title": "英語補習",
+            "date": "2026-12-21",
+            "start_time": "09:00",
+            "end_time": "10:00",
+        }
+        ev_15 = {
+            "source": "classi",
+            "category": "補習",
+            "title": "英語補習",
+            "date": "2026-12-21",
+            "start_time": "15:00",
+            "end_time": "16:00",
+        }
+        ev_18 = {
+            "source": "classi",
+            "category": "補習",
+            "title": "英語補習",
+            "date": "2026-12-21",
+            "start_time": "18:00",
+            "end_time": "19:00",
+        }
+        base_col = {
+            "collected_at": "2026-12-14T07:00:00+09:00",
+            "run_date": "2026-12-14",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [],
+            "notices": [],
+        }
+
+        col_1 = dict(base_col, events=[ev_09, ev_15])
+        des_1 = [e for e in sync_planner.build_desired_events(col_1, SAMPLE_CONFIG) if e["kind"] == "event"]
+        self.assertEqual(len(des_1), 2)
+        existing_2 = [
+            {
+                "id": f"ev-idless-{i}",
+                "summary": e["summary"],
+                "description": e["description"],
+                "start": {"dateTime": e["start"]},
+                "end": {"dateTime": e["end"]},
+                "colorId": e["color_id"],
+            }
+            for i, e in enumerate(des_1)
+        ]
+
+        # Reversed order (15:00 then 09:00) -> both skip with original event_ids
+        col_rev = dict(base_col, events=[ev_15, ev_09])
+        plan_rev = sync_planner.compute_sync_plan(col_rev, existing_2, SAMPLE_CONFIG)
+        acts_rev = [a for a in plan_rev["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(acts_rev), 2)
+        self.assertTrue(all(a["action"] == "skip" for a in acts_rev), msg=acts_rev)
+        self.assertEqual({a["event_id"] for a in acts_rev}, {"ev-idless-0", "ev-idless-1"})
+
+        # Only 15:00 remains -> skips ev-idless-1 without hijacking ev-idless-0 (09:00)
+        col_only_15 = dict(base_col, events=[ev_15])
+        plan_only_15 = sync_planner.compute_sync_plan(col_only_15, existing_2, SAMPLE_CONFIG)
+        acts_15 = [a for a in plan_only_15["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(acts_15), 1)
+        self.assertEqual(acts_15[0]["action"], "skip")
+        self.assertEqual(acts_15[0]["event_id"], "ev-idless-1")
+
+        # Adding a 3rd time slot (18:00) ahead of 15:00 & 09:00 creates only 18:00 and skips both existing
+        col_3 = dict(base_col, events=[ev_18, ev_15, ev_09])
+        plan_3 = sync_planner.compute_sync_plan(col_3, existing_2, SAMPLE_CONFIG)
+        acts_3 = [a for a in plan_3["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(acts_3), 3)
+        self.assertEqual(sum(1 for a in acts_3 if a["action"] == "create"), 1, msg=acts_3)
+        self.assertEqual(sum(1 for a in acts_3 if a["action"] == "skip"), 2, msg=acts_3)
+
+        des_3 = [
+            e
+            for e in sync_planner.build_desired_events(
+                col_3, SAMPLE_CONFIG, existing_map=sync_planner._index_existing_events(existing_2)
+            )
+            if e["kind"] == "event"
+        ]
+        ev_18_des = next(e for e in des_3 if e["start"] == "2026-12-21T18:00:00+09:00")
+        existing_3 = list(existing_2) + [
+            {
+                "id": "ev-idless-2",
+                "summary": ev_18_des["summary"],
+                "description": ev_18_des["description"],
+                "start": {"dateTime": ev_18_des["start"]},
+                "end": {"dateTime": ev_18_des["end"]},
+                "colorId": ev_18_des["color_id"],
+            }
+        ]
+        plan_3_rerun = sync_planner.compute_sync_plan(col_3, existing_3, SAMPLE_CONFIG)
+        acts_3_rerun = [a for a in plan_3_rerun["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(acts_3_rerun), 3)
+        self.assertTrue(all(a["action"] == "skip" for a in acts_3_rerun), msg=acts_3_rerun)
+
+        # 2. Container-URL 3 timed events stay idempotent when reversed (18:00 must not hijack 15:00's fallback)
+        url = "https://platform.classi.jp/api/group2/777"
+        col_u3 = dict(base_col, events=[dict(ev_09, url=url), dict(ev_15, url=url), dict(ev_18, url=url)])
+        des_u3 = [e for e in sync_planner.build_desired_events(col_u3, SAMPLE_CONFIG) if e["kind"] == "event"]
+        self.assertEqual(len(des_u3), 3)
+        existing_u3 = [
+            {
+                "id": f"ev-u3-{i}",
+                "summary": e["summary"],
+                "description": e["description"],
+                "start": {"dateTime": e["start"]},
+                "end": {"dateTime": e["end"]},
+                "colorId": e["color_id"],
+            }
+            for i, e in enumerate(des_u3)
+        ]
+        col_u3_rev = dict(base_col, events=[dict(ev_18, url=url), dict(ev_15, url=url), dict(ev_09, url=url)])
+        plan_u3_rev = sync_planner.compute_sync_plan(col_u3_rev, existing_u3, SAMPLE_CONFIG)
+        acts_u3_rev = [a for a in plan_u3_rev["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(acts_u3_rev), 3)
+        self.assertTrue(all(a["action"] == "skip" for a in acts_u3_rev), msg=acts_u3_rev)
+
+    def test_review_fix_mixed_allday_timed_multidate_assignments_overdue_and_drifted_secondary(self) -> None:
+        base_col = {
+            "collected_at": "2026-12-15T07:00:00+09:00",
+            "run_date": "2026-12-15",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [],
+            "events": [],
+            "notices": [],
+        }
+
+        def _to_existing(desired_evs, prefix):
+            return [
+                {
+                    "id": f"{prefix}-{i}",
+                    "summary": e["summary"],
+                    "description": e["description"],
+                    "start": {"date": e["start"]} if e["all_day"] else {"dateTime": e["start"]},
+                    "end": {"date": e["end"]} if e["all_day"] else {"dateTime": e["end"]},
+                    "colorId": e["color_id"],
+                }
+                for i, e in enumerate(desired_evs)
+            ]
+
+        # 1. Mixed all-day + timed ID-less events with identical title on the same day
+        ev_allday = {"source": "classi", "category": "補習", "title": "英語補習", "date": "2026-12-21"}
+        ev_15 = {
+            "source": "classi",
+            "category": "補習",
+            "title": "英語補習",
+            "date": "2026-12-21",
+            "start_time": "15:00",
+            "end_time": "16:00",
+        }
+        # Run 1 timed-first must NOT drop the all-day event
+        des_tf = [
+            e for e in sync_planner.build_desired_events(dict(base_col, events=[ev_15, ev_allday]), SAMPLE_CONFIG)
+            if e["kind"] == "event"
+        ]
+        self.assertEqual(len(des_tf), 2)
+        self.assertEqual({e["start"] for e in des_tf}, {"2026-12-21T15:00:00+09:00", "2026-12-21"})
+
+        # Run 1 all-day-first -> Run 2 reversed & Run 2 single-remaining must skip cleanly without hijacking
+        des_af = [
+            e for e in sync_planner.build_desired_events(dict(base_col, events=[ev_allday, ev_15]), SAMPLE_CONFIG)
+            if e["kind"] == "event"
+        ]
+        existing_mix = _to_existing(des_af, "ev-mix")
+        plan_mix_rev = sync_planner.compute_sync_plan(dict(base_col, events=[ev_15, ev_allday]), existing_mix, SAMPLE_CONFIG)
+        acts_mix_rev = [a for a in plan_mix_rev["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(acts_mix_rev), 2)
+        self.assertTrue(all(a["action"] == "skip" for a in acts_mix_rev), msg=acts_mix_rev)
+        self.assertEqual({a["event_id"] for a in acts_mix_rev}, {"ev-mix-0", "ev-mix-1"})
+
+        plan_mix_only15 = sync_planner.compute_sync_plan(dict(base_col, events=[ev_15]), existing_mix, SAMPLE_CONFIG)
+        acts_mix_only15 = [a for a in plan_mix_only15["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(acts_mix_only15), 1)
+        self.assertEqual(acts_mix_only15[0]["action"], "skip")
+        self.assertEqual(acts_mix_only15[0]["event_id"], "ev-mix-1")
+
+        # Container-URL -> URL-less transition for mixed all-day + timed updates in place (no replace / no duplicate)
+        mix_url = "https://platform.classi.jp/api/group2/888"
+        des_umix = [
+            e
+            for e in sync_planner.build_desired_events(
+                dict(base_col, events=[dict(ev_allday, url=mix_url), dict(ev_15, url=mix_url)]), SAMPLE_CONFIG
+            )
+            if e["kind"] == "event"
+        ]
+        existing_umix = _to_existing(des_umix, "ev-umix")
+        plan_umix_drop = sync_planner.compute_sync_plan(dict(base_col, events=[ev_allday, ev_15]), existing_umix, SAMPLE_CONFIG)
+        acts_umix_drop = [a for a in plan_umix_drop["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(acts_umix_drop), 2)
+        self.assertTrue(all(a["action"] == "update" for a in acts_umix_drop), msg=acts_umix_drop)
+        self.assertEqual({a["event_id"] for a in acts_umix_drop}, {"ev-umix-0", "ev-umix-1"})
+
+        # 2. Two ID-less assignments with identical (source, subject, title) on different due dates:
+        #    reversed order & single remaining must skip both main and notice without hijacking/duplicating
+        a1 = {"source": "loilo", "subject": "数学Ⅰ", "title": "小テスト直し", "due_date": "2026-12-20", "submitted": False}
+        a2 = {"source": "loilo", "subject": "数学Ⅰ", "title": "小テスト直し", "due_date": "2026-12-27", "submitted": False}
+        des_asgn = [
+            e for e in sync_planner.build_desired_events(dict(base_col, assignments=[a1, a2]), SAMPLE_CONFIG)
+            if e["kind"] != "summary"
+        ]
+        self.assertEqual(len(des_asgn), 4)
+        existing_asgn = _to_existing(des_asgn, "ev-asgn")
+
+        plan_asgn_rev = sync_planner.compute_sync_plan(dict(base_col, assignments=[a2, a1]), existing_asgn, SAMPLE_CONFIG)
+        acts_asgn_rev = [a for a in plan_asgn_rev["actions"] if not a["sync_id"].startswith("daily-summary:")]
+        self.assertEqual(len(acts_asgn_rev), 4)
+        self.assertTrue(all(a["action"] == "skip" for a in acts_asgn_rev), msg=acts_asgn_rev)
+        self.assertEqual({a["event_id"] for a in acts_asgn_rev}, {f"ev-asgn-{i}" for i in range(4)})
+
+        plan_asgn_only2 = sync_planner.compute_sync_plan(dict(base_col, assignments=[a2]), existing_asgn, SAMPLE_CONFIG)
+        acts_asgn_only2 = [a for a in plan_asgn_only2["actions"] if not a["sync_id"].startswith("daily-summary:")]
+        self.assertEqual(len(acts_asgn_only2), 2)
+        self.assertTrue(all(a["action"] == "skip" for a in acts_asgn_only2), msg=acts_asgn_only2)
+        self.assertEqual({a["event_id"] for a in acts_asgn_only2}, {"ev-asgn-2", "ev-asgn-3"})
+
+        # Single ID-less assignment whose deadline shifts from 12-20 -> 12-27 still replaces in place (no duplicate)
+        plan_single_shift = sync_planner.compute_sync_plan(dict(base_col, assignments=[a2]), existing_asgn[:2], SAMPLE_CONFIG)
+        acts_single_shift = [a for a in plan_single_shift["actions"] if not a["sync_id"].startswith("daily-summary:")]
+        self.assertEqual(len(acts_single_shift), 2)
+        self.assertTrue(all(a["action"] == "replace" for a in acts_single_shift), msg=acts_single_shift)
+
+        # 3. Two ID-less overdue assignments with identical (source, subject, title) on different past due dates
+        ov1 = {"source": "loilo", "subject": "数学Ⅰ", "title": "小テスト直し", "due_date": "2026-12-10", "submitted": False}
+        ov2 = {"source": "loilo", "subject": "数学Ⅰ", "title": "小テスト直し", "due_date": "2026-12-13", "submitted": False}
+        des_ov = [
+            e for e in sync_planner.build_desired_events(dict(base_col, assignments=[ov1, ov2]), SAMPLE_CONFIG)
+            if e["kind"] != "summary"
+        ]
+        self.assertEqual(len(des_ov), 4)
+        existing_ov = _to_existing(des_ov, "ev-ov")
+        plan_ov_rev = sync_planner.compute_sync_plan(dict(base_col, assignments=[ov2, ov1]), existing_ov, SAMPLE_CONFIG)
+        acts_ov_rev = [a for a in plan_ov_rev["actions"] if not a["sync_id"].startswith("daily-summary:")]
+        self.assertEqual(len(acts_ov_rev), 4)
+        self.assertTrue(all(a["action"] == "skip" for a in acts_ov_rev), msg=acts_ov_rev)
+        self.assertEqual({a["event_id"] for a in acts_ov_rev}, {f"ev-ov-{i}" for i in range(4)})
+
+        plan_ov_only2 = sync_planner.compute_sync_plan(dict(base_col, assignments=[ov2]), existing_ov, SAMPLE_CONFIG)
+        acts_ov_only2 = [a for a in plan_ov_only2["actions"] if not a["sync_id"].startswith("daily-summary:")]
+        self.assertEqual(len(acts_ov_only2), 2)
+        self.assertTrue(all(a["action"] == "skip" for a in acts_ov_only2), msg=acts_ov_only2)
+        self.assertEqual({a["event_id"] for a in acts_ov_only2}, {"ev-ov-2", "ev-ov-3"})
+
+        # 4. Manually drifted secondary_fallback_sync_id (15:00 dragged to 16:00) is restored via update, not dropped
+        ev_09 = {
+            "source": "classi",
+            "category": "補習",
+            "title": "英語補習",
+            "date": "2026-12-21",
+            "start_time": "09:00",
+            "end_time": "10:00",
+        }
+        des_09_15 = [
+            e for e in sync_planner.build_desired_events(dict(base_col, events=[ev_09, ev_15]), SAMPLE_CONFIG)
+            if e["kind"] == "event"
+        ]
+        existing_drifted = _to_existing(des_09_15, "ev-drift")
+        existing_drifted[1]["start"] = {"dateTime": "2026-12-21T16:00:00+09:00"}
+        existing_drifted[1]["end"] = {"dateTime": "2026-12-21T17:00:00+09:00"}
+        plan_drift = sync_planner.compute_sync_plan(dict(base_col, events=[ev_15, ev_09]), existing_drifted, SAMPLE_CONFIG)
+        acts_drift = [a for a in plan_drift["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual(len(acts_drift), 2)
+        by_eid = {a["event_id"]: a for a in acts_drift}
+        self.assertEqual(by_eid["ev-drift-0"]["action"], "skip")
+        self.assertEqual(by_eid["ev-drift-1"]["action"], "update")
 
     def test_timeline_reconciliation_and_unverified_timeline_excluded_from_overdue(self) -> None:
         existing_events = [

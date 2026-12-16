@@ -377,6 +377,321 @@ class TestVmOps(unittest.TestCase):
                 else:
                     os.environ["DBUS_SESSION_BUS_ADDRESS"] = prev_bus
 
+    def test_audit_fix_agy_bridge_429_false_positive_and_nonzero_no_transcript_hijack(self) -> None:
+        # Bare "429" in line numbers must not misclassify as quota error
+        self.assertIsNone(agy_bridge.classify_error("SyntaxError at line 429", ""))
+        self.assertTrue((agy_bridge.classify_error("HTTP 429 Too Many Requests", "") or "").startswith("quota:"))
+        # Path traversal in conversation is safely rejected
+        with tempfile.TemporaryDirectory() as td:
+            txt, cid = agy_bridge.transcript_fallback(0, brain_dir=Path(td), conversation="../etc")
+            self.assertIsNone(txt)
+            self.assertIsNone(cid)
+
+        # Invalid --timeout <= 0 is rejected cleanly
+        with tempfile.TemporaryDirectory() as td:
+            p = subprocess.run(
+                [sys.executable, str(AGY_BRIDGE_PATH), "--cwd", td, "--timeout", "0"],
+                input="hello",
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("--timeout", json.loads(p.stdout)["error"])
+
+        # Non-zero exit must NOT return ok=True via transcript_fallback even if a transcript was updated
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            brain = td_path / ".gemini" / "antigravity-cli" / "brain"
+            log_dir = brain / "conv-err" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            tr = log_dir / "transcript.jsonl"
+            fake_bin = td_path / "bin"
+            fake_bin.mkdir()
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text(
+                f'#!/usr/bin/env bash\n'
+                f'echo \'{{"type":"PLANNER_RESPONSE","response":"STALE_OR_PARTIAL"}}\' > "{tr}"\n'
+                f'echo "auth failure" >&2\n'
+                f'exit 1\n',
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            orig_home = os.environ.get("HOME")
+            orig_path = os.environ.get("PATH", "")
+            try:
+                os.environ["HOME"] = str(td_path)
+                os.environ["PATH"] = f"{fake_bin}:{orig_path}"
+                res = agy_bridge.run_agy(
+                    str(fake_agy),
+                    "hello",
+                    td_path,
+                    "plan",
+                    None,
+                    "conv-err",
+                    10,
+                )
+                self.assertFalse(res.get("ok"), msg=res)
+                self.assertEqual(res.get("exit_code"), 1)
+                self.assertEqual(res.get("source"), "none")
+            finally:
+                if orig_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = orig_home
+                os.environ["PATH"] = orig_path
+
+    def test_audit_fix_proxy_connect_validation_and_diagnose_safe_cache_counts(self) -> None:
+        # Non-integer port and unsupported proxy scheme exit cleanly without traceback
+        p_bad_port = subprocess.run(
+            [sys.executable, str(PROXY_CONNECT_PATH), "github.com", "notaport"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertNotEqual(p_bad_port.returncode, 0)
+        self.assertNotIn("Traceback", p_bad_port.stderr)
+
+        env = dict(os.environ)
+        env["HTTPS_PROXY"] = "socks5://127.0.0.1:1080"
+        env.pop("https_proxy", None)
+        p_bad_scheme = subprocess.run(
+            [sys.executable, str(PROXY_CONNECT_PATH), "github.com", "22"],
+            env=env, capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertNotEqual(p_bad_scheme.returncode, 0)
+        self.assertIn("HTTPS_PROXY invalid", p_bad_scheme.stderr)
+
+        # diagnose_safe.sh reports parsed_cache & ocr_cache integer counts without leaking PII
+        diag_src = REPO_ROOT / "scripts" / "diagnose_safe.sh"
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = Path(td) / "repo"
+            (fake_repo / "scripts").mkdir(parents=True)
+            (fake_repo / "data").mkdir(mode=0o700)
+            diag_copy = fake_repo / "scripts" / "diagnose_safe.sh"
+            diag_copy.write_text(diag_src.read_text(encoding="utf-8"), encoding="utf-8")
+            diag_copy.chmod(0o700)
+            (fake_repo / "data" / "parsed_items_cache.json").write_text(
+                json.dumps({"schemaVersion": 1, "entries": {"h1": {"text": "SECRET_PII"}}, "failures": {"f1": {"count": 1}}}),
+                encoding="utf-8",
+            )
+            (fake_repo / "data" / "ocr_cache.json").write_text(
+                json.dumps({"img1": {"text": "SECRET_OCR"}}),
+                encoding="utf-8",
+            )
+            res = subprocess.run(["bash", str(diag_copy)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("parsed_cache: entries=1 failures=1", res.stdout)
+            self.assertIn("ocr_cache: entries=1", res.stdout)
+            self.assertNotIn("SECRET_PII", res.stdout)
+            self.assertNotIn("SECRET_OCR", res.stdout)
+
+        # fix_perms.sh tightens files inside data/ and logs/ to 0600
+        fix_src = REPO_ROOT / "scripts" / "fix_perms.sh"
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = Path(td) / "repo"
+            (fake_repo / "scripts").mkdir(parents=True)
+            (fake_repo / "data").mkdir(mode=0o755)
+            (fake_repo / "logs").mkdir(mode=0o755)
+            (fake_repo / "run_daily.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            fix_copy = fake_repo / "scripts" / "fix_perms.sh"
+            fix_copy.write_text(fix_src.read_text(encoding="utf-8"), encoding="utf-8")
+            fix_copy.chmod(0o700)
+            data_f = fake_repo / "data" / "loilo_state.json"
+            log_f = fake_repo / "logs" / "latest.log"
+            data_f.write_text("{}", encoding="utf-8")
+            log_f.write_text("log\n", encoding="utf-8")
+            data_f.chmod(0o644)
+            log_f.chmod(0o644)
+            res_fix = subprocess.run(["bash", str(fix_copy)], capture_output=True, text=True, check=False)
+            self.assertEqual(res_fix.returncode, 0, msg=res_fix.stderr)
+            self.assertEqual(data_f.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(log_f.stat().st_mode & 0o777, 0o600)
+
+    def test_review_fix_agy_bridge_plain_text_keywords_raw_json_nonstring_response_and_dot_conv(self) -> None:
+        # 1. conversation="." and null byte must be rejected by transcript_fallback
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td)
+            esc_dir = brain / ".system_generated" / "logs"
+            esc_dir.mkdir(parents=True)
+            (esc_dir / "transcript.jsonl").write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "response": "ESCAPED"}) + "\n", encoding="utf-8"
+            )
+            self.assertEqual(agy_bridge.transcript_fallback(0, brain_dir=brain, conversation="."), (None, None))
+            self.assertEqual(agy_bridge.transcript_fallback(0, brain_dir=brain, conversation="conv\x00x"), (None, None))
+
+        # 2. parse_json_output ignores plain-mode raw JSON answers without status/response
+        self.assertIsNone(agy_bridge.parse_json_output('{"results":[{"ref_id":1,"assignments":[]}]}'))
+        self.assertIsNotNone(agy_bridge.parse_json_output('{"status":"SUCCESS","response":"ok"}'))
+
+        # 3. run_agy: rc=0 plain-text mentioning error keywords succeeds without retry;
+        #    plain-mode raw JSON succeeds; non-string JSON response (list) does not crash.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            orig_home = os.environ.get("HOME")
+            try:
+                os.environ["HOME"] = str(td_path)
+                cases = [
+                    (
+                        "plain_keywords",
+                        '#!/usr/bin/env bash\necho "Review: handle invalid_grant, HTTP 429, quota, and unknown flag safely."\nexit 0\n',
+                        "Review: handle invalid_grant, HTTP 429, quota, and unknown flag safely.",
+                    ),
+                    (
+                        "raw_json",
+                        '#!/usr/bin/env bash\necho \'{"results":[{"ref_id":1}]}\'\nexit 0\n',
+                        '{"results":[{"ref_id":1}]}',
+                    ),
+                    (
+                        "list_response",
+                        '#!/usr/bin/env bash\necho \'{"status":"SUCCESS","response":["part1","part2"]}\'\nexit 0\n',
+                        "part1\npart2",
+                    ),
+                ]
+                for name, body, expected in cases:
+                    fake = td_path / f"agy_{name}"
+                    fake.write_text(body, encoding="utf-8")
+                    fake.chmod(0o755)
+                    res = agy_bridge.run_agy(str(fake), "hello", td_path, "plan", None, None, 10)
+                    self.assertTrue(res["ok"], msg=(name, res))
+                    self.assertEqual(res["response"], expected, msg=(name, res))
+            finally:
+                if orig_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = orig_home
+
+    def test_review_fix_proxy_connect_https_tls_256kb_eof_over_socketpair(self) -> None:
+        import shutil
+        import ssl
+
+        if not shutil.which("openssl"):
+            self.skipTest("openssl binary not available")
+
+        proxy_mod = _load_module("vm_ops_proxy_connect_tls", PROXY_CONNECT_PATH)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cert_path = td_path / "cert.pem"
+            key_path = td_path / "key.pem"
+            gen = subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", str(key_path), "-out", str(cert_path),
+                    "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            if gen.returncode != 0:
+                self.skipTest(f"openssl cert generation failed: {gen.stderr}")
+
+            payload = b"0123456789abcdef" * 16384  # 262,144 bytes (256KB)
+            trailing = b"TRAILER_AFTER_CLIENT_EOF"
+            s_srv_raw, s_cli_raw = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            srv_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            srv_err = []
+            captured_hdrs = []
+
+            def _serve_tls():
+                try:
+                    with srv_ctx.wrap_socket(s_srv_raw, server_side=True) as conn:
+                        conn.settimeout(10)
+                        buf = b""
+                        while b"\r\n\r\n" not in buf:
+                            ch = conn.recv(4096)
+                            if not ch:
+                                return
+                            buf += ch
+                        hdr, rest = buf.split(b"\r\n\r\n", 1)
+                        captured_hdrs.append(hdr.decode("latin1", errors="replace"))
+                        conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        if rest:
+                            conn.sendall(rest)
+                        while True:
+                            data = conn.recv(65536)
+                            if not data:
+                                break
+                            conn.sendall(data)
+                        # Send trailing server data AFTER client half-close EOF
+                        conn.sendall(trailing)
+                        try:
+                            socket.socket.shutdown(conn, socket.SHUT_WR)
+                        except OSError:
+                            pass
+                except Exception as exc:
+                    srv_err.append(repr(exc))
+
+            t = threading.Thread(target=_serve_tls, daemon=True)
+            t.start()
+
+            # Feed payload on pipe stdin, read relayed stdout from pipe, exercising proxy-connect.py main()
+            in_r, in_w = os.pipe()
+            out_r, out_w = os.pipe()
+            received = bytearray()
+
+            def _writer():
+                try:
+                    view = memoryview(payload)
+                    while view:
+                        n = os.write(in_w, view[:65536])
+                        view = view[n:]
+                finally:
+                    os.close(in_w)
+
+            def _reader():
+                try:
+                    while True:
+                        chunk = os.read(out_r, 65536)
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+                finally:
+                    os.close(out_r)
+
+            tw = threading.Thread(target=_writer, daemon=True)
+            tr = threading.Thread(target=_reader, daemon=True)
+            tw.start()
+            tr.start()
+
+            old_argv = sys.argv
+            old_stdin = sys.stdin
+            old_stdout = sys.stdout
+            old_create_conn = socket.create_connection
+            old_env = dict(os.environ)
+            try:
+                sys.argv = ["proxy-connect.py", "github.com", "22"]
+                os.environ["HTTPS_PROXY"] = "https://user%40a:p%40ss@127.0.0.1:8443"
+                os.environ.pop("https_proxy", None)
+                os.environ["NODE_EXTRA_CA_CERTS"] = str(cert_path)
+                socket.create_connection = lambda addr, timeout=None: s_cli_raw
+                sys.stdin = os.fdopen(in_r, "r", buffering=1)
+                sys.stdout = os.fdopen(out_w, "w", buffering=1)
+                proxy_mod.main()
+            finally:
+                try:
+                    sys.stdout.close()
+                except Exception:
+                    pass
+                try:
+                    sys.stdin.close()
+                except Exception:
+                    pass
+                sys.argv = old_argv
+                sys.stdin = old_stdin
+                sys.stdout = old_stdout
+                socket.create_connection = old_create_conn
+                os.environ.clear()
+                os.environ.update(old_env)
+
+            tw.join(timeout=10)
+            tr.join(timeout=10)
+            t.join(timeout=10)
+            self.assertEqual(srv_err, [])
+            self.assertEqual(bytes(received), payload + trailing)
+            self.assertEqual(len(captured_hdrs), 1)
+            expected_auth = base64.b64encode(b"user@a:p@ss").decode("ascii")
+            self.assertIn(f"Proxy-Authorization: Basic {expected_auth}", captured_hdrs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

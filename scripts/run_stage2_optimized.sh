@@ -4,6 +4,12 @@ set -euo pipefail
 # 生成ファイルを常に権限 600 に固定
 umask 077
 
+# ネストした agy 実行のデッドロックを防止（直接呼び出し時も安全に除去）
+for _v in "${!ANTIGRAVITY_@}" "${!RPC_PROXY_@}"; do
+  [ -n "$_v" ] && unset "$_v"
+done
+unset _v
+
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 
 # FORCE_SYNC の真偽値文字列・整数を正規化（.env.example の false/true 互換）
@@ -15,9 +21,13 @@ esac
 # Pipeline-internal AI is Hydrogen regardless of caller AGY_MODEL (Neon elsewhere).
 AGY_MODEL="${PIPELINE_AGY_MODEL:-gemini-4-hydrogen-medium}"
 
-PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
-if [ -x /usr/local/bin/python3 ]; then
-  PYTHON_BIN="/usr/local/bin/python3"
+if [ -z "${PYTHON_BIN:-}" ]; then
+  PYTHON_BIN="$(command -v python3 || true)"
+  if [ -x /opt/homebrew/bin/python3 ]; then
+    PYTHON_BIN="/opt/homebrew/bin/python3"
+  elif [ -x /usr/local/bin/python3 ]; then
+    PYTHON_BIN="/usr/local/bin/python3"
+  fi
 fi
 if [ -z "$PYTHON_BIN" ]; then
   echo "ERROR: python3 が見つかりません。" >&2
@@ -77,7 +87,8 @@ check_calendar_cli_log() {
 }
 
 ensure_keyring_unlocked() {
-  if [ ! -f "$HOME/workspace/school-daily/ensure-keyring.sh" ]; then
+  local keyring_script="${AGY_KEYRING_SCRIPT:-$HOME/workspace/school-daily/ensure-keyring.sh}"
+  if [ ! -f "$keyring_script" ]; then
     return 0
   fi
 
@@ -85,8 +96,8 @@ ensure_keyring_unlocked() {
     local rc=0
     umask 022
     set +euo pipefail
-    # shellcheck disable=SC1091
-    source "$HOME/workspace/school-daily/ensure-keyring.sh"
+    # shellcheck disable=SC1090,SC1091
+    source "$keyring_script"
     rc=$?
     set -euo pipefail
     umask 077
@@ -176,19 +187,25 @@ sync_calendar() {
   chmod 600 "$SYNC_COMMANDS_FILE"
 
   # PR #17以降は --execute-plan（アクション単位リトライ＆404許容）を優先使用
-  if "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --help 2>&1 | grep -q -- '--execute-plan'; then
-    if ! "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --execute-plan "$SYNC_PLAN_FILE" 2>>"$CALENDAR_CLI_LOG"; then
-      check_calendar_cli_log || true
-      echo "ERROR: calendar plan execution failed" >&2
-      return 1
-    fi
-  else
-    if ! bash "$SYNC_COMMANDS_FILE" 2>>"$CALENDAR_CLI_LOG"; then
-      check_calendar_cli_log || true
-      echo "ERROR: sync_commands.sh failed" >&2
-      return 1
-    fi
-  fi
+  # pipefail 下で --help | grep -q の SIGPIPE による誤フォールバックを避けるため変数展開で判定
+  local planner_help=""
+  planner_help="$("$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --help 2>&1 || true)"
+  case "$planner_help" in
+    *--execute-plan*)
+      if ! "$PYTHON_BIN" "$REPO_DIR/sync_planner.py" --execute-plan "$SYNC_PLAN_FILE" 2>>"$CALENDAR_CLI_LOG"; then
+        check_calendar_cli_log || true
+        echo "ERROR: calendar plan execution failed" >&2
+        return 1
+      fi
+      ;;
+    *)
+      if ! bash "$SYNC_COMMANDS_FILE" 2>>"$CALENDAR_CLI_LOG"; then
+        check_calendar_cli_log || true
+        echo "ERROR: sync_commands.sh failed" >&2
+        return 1
+      fi
+      ;;
+  esac
   check_calendar_cli_log
 
   if [ "$should_record" -eq 1 ]; then
@@ -223,10 +240,12 @@ if [ "$STATE" = "noop" ]; then
 fi
 
 if [ "$STATE" = "summary_only" ] && [ -f "$COLLECTED_FILE" ]; then
-  echo "METRICS: mode=summary_only items_total=0 items_bypassed=0 items_cached=0 items_sent_to_ai=0 ai_input_chars=0 ai_output_chars=0" >&2
-  "$PYTHON_BIN" "$REPO_DIR/pre_processor.py" refresh-summary --collected "$COLLECTED_FILE" --config "$CONFIG_FILE" >/dev/null
-  sync_calendar 1
-  exit 0
+  if "$PYTHON_BIN" "$REPO_DIR/pre_processor.py" refresh-summary --collected "$COLLECTED_FILE" --config "$CONFIG_FILE" >/dev/null 2>&1; then
+    echo "METRICS: mode=summary_only items_total=0 items_bypassed=0 items_cached=0 items_sent_to_ai=0 ai_input_chars=0 ai_output_chars=0" >&2
+    sync_calendar 1
+    exit 0
+  fi
+  echo "WARN: collected.json invalid during summary_only; falling back to prepare" >&2
 fi
 
 # 2. prepare（構造化バイパス・アイテム単位キャッシュ判定）
