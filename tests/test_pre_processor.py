@@ -1574,6 +1574,103 @@ class TestPreProcessor(unittest.TestCase):
         self.assertEqual((ev_valid_end["start_time"], ev_valid_end["end_time"]), ("10:40", "11:30"))
         self.assertIsNotNone(pre_processor.TIMETABLE_TRIGGER_RE.search("第3時限目に教室変更"))
 
+    def test_p0p1_reconcile_strips_prefixes_bidirectional_nums_no_unmatched_fallback_and_propagates_unverified(
+        self,
+    ) -> None:
+        raw = {
+            "loilo": {
+                "status": "ok",
+                "active_submissions": [
+                    {
+                        "course": "論理・表現I",
+                        "title": "プリント60・61",
+                        "deadline_text": "2026年12月16日 22:00",
+                        "external_id": "13067406-sub-70",
+                        "url": "https://loilonote.app/_/13067406/submissions/70",
+                        "submitted": True,
+                        "is_closed": True,
+                        "detail_loaded": True,
+                    },
+                    {
+                        "course": "論理・表現I",
+                        "title": "関係詞確認",
+                        "deadline_text": "2026年12月16日 22:00",
+                        "external_id": "13067406-sub-65",
+                        "url": "https://loilonote.app/_/13067406/submissions/65",
+                        "submitted": False,
+                        "is_closed": True,
+                        "detail_loaded": True,
+                    },
+                    {
+                        "course": "論理・表現I",
+                        "title": "詳細未取得課題",
+                        "deadline_text": "2026年12月15日 22:00",
+                        "external_id": "",
+                        "url": "https://loilonote.app/_/13067406/submissions",
+                        "submitted": False,
+                        "is_closed": True,
+                        "detail_loaded": False,
+                        "submission_verified": False,
+                    },
+                ],
+                "recent_timeline": [],
+            },
+            "classi": {"status": "ok", "sections": {}},
+        }
+        aliases = {"論理・表現I": "論理・表現Ⅰ"}
+        bypassed, _ = pre_processor.extract_items_from_raw(raw, base_date=dt.date(2026, 12, 17), aliases=aliases)
+        unverified_box = next(x for x in bypassed if "詳細未取得課題" in x["title"])
+        self.assertIs(unverified_box.get("submission_verified"), False)
+
+        timeline_items = [
+            {
+                "source": "loilo_timeline",
+                "subject": "論理・表現Ⅰ",
+                "title": "[OCR要確認] プリント60",
+                "due_date": "2026-12-16",
+                "submitted": False,
+            },
+            {
+                "source": "loilo_timeline",
+                "subject": "論理・表現Ⅰ",
+                "title": "L23 Exercises",
+                "due_date": "2026-12-16",
+                "submitted": False,
+            },
+            {
+                "source": "loilo_timeline",
+                "subject": "論理・表現Ⅰ",
+                "title": "関係詞確認テスト",
+                "due_date": "2026-12-16",
+                "submitted": False,
+            },
+            {
+                "source": "loilo_timeline",
+                "subject": "論理・表現Ⅰ",
+                "title": "詳細未取得課題",
+                "due_date": "2026-12-15",
+                "submitted": False,
+            },
+        ]
+        reconciled = pre_processor.reconcile_timeline_assignments(bypassed + timeline_items)
+        by_title = {x["title"]: x for x in reconciled if x["source"] == "loilo_timeline"}
+
+        # [OCR要確認] プリント60 matches [ロイロ課題] 論理・表現Ⅰ: プリント60・61 (submitted=True)
+        self.assertTrue(by_title["[OCR要確認] プリント60"]["submission_verified"])
+        self.assertTrue(by_title["[OCR要確認] プリント60"]["submitted"])
+
+        # Unmatched title on same (subject, due_date) MUST stay submission_verified=False
+        self.assertFalse(by_title["L23 Exercises"]["submission_verified"])
+        self.assertFalse(by_title["L23 Exercises"]["submitted"])
+
+        # Matched unsubmitted box propagates external_id for mute check
+        self.assertTrue(by_title["関係詞確認テスト"]["submission_verified"])
+        self.assertFalse(by_title["関係詞確認テスト"]["submitted"])
+        self.assertEqual(by_title["関係詞確認テスト"].get("reconciled_external_ids"), ["13067406-sub-65"])
+
+        # Unverified closed box does NOT verify timeline item
+        self.assertFalse(by_title["詳細未取得課題"]["submission_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

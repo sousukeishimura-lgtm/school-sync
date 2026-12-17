@@ -638,6 +638,38 @@ def _norm_reconcile_text(value: Any) -> str:
     return re.sub(r"\s+", "", _norm_text(value)).lower()
 
 
+def _norm_reconcile_title(title: Any, subject: Any) -> str:
+    cleaned = _strip_redundant_assignment_prefix(_norm_text(title), _norm_text(subject))
+    cleaned = re.sub(r"^(?:\[(?:提出済|遅れ|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)\]\s*)+", "", cleaned).strip()
+    cleaned = _strip_redundant_assignment_prefix(cleaned, _norm_text(subject))
+    return _norm_reconcile_text(cleaned)
+
+
+def _is_sync_id_muted(sid: str, muted_sync_ids: set[str], ext_slug: str = "") -> bool:
+    if not muted_sync_ids:
+        return False
+    if sid and sid in muted_sync_ids:
+        return True
+    if ext_slug and ext_slug in muted_sync_ids:
+        return True
+    if sid:
+        parts = sid.split(":", 2)
+        if len(parts) == 3:
+            src, kind, tail = parts
+            if tail and tail in muted_sync_ids:
+                return True
+            if kind == "assignment" and f"{src}:assignment-overdue:{tail}" in muted_sync_ids:
+                return True
+            if kind == "assignment-overdue" and f"{src}:assignment:{tail}" in muted_sync_ids:
+                return True
+            if ext_slug and (
+                f"{src}:assignment:{ext_slug}" in muted_sync_ids
+                or f"{src}:assignment-overdue:{ext_slug}" in muted_sync_ids
+            ):
+                return True
+    return False
+
+
 def _reconcile_timeline_assignments(assignments: List[Any]) -> List[Dict[str, Any]]:
     """Reconcile loilo_timeline assignments against loilo_submission boxes by (subject, due_date)."""
     submission_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
@@ -647,6 +679,8 @@ def _reconcile_timeline_assignments(assignments: List[Any]) -> List[Dict[str, An
         raw_src = _norm_text(item.get("source")).lower()
         due_obj = _parse_date(item.get("due_date"))
         if raw_src != "loilo_submission" or not due_obj:
+            continue
+        if "submission_verified" in item and not _cfg_bool(item.get("submission_verified")):
             continue
         subj_key = _norm_reconcile_text(item.get("subject"))
         submission_groups.setdefault((subj_key, due_obj.isoformat()), []).append(item)
@@ -663,23 +697,29 @@ def _reconcile_timeline_assignments(assignments: List[Any]) -> List[Dict[str, An
         due_obj = _parse_date(updated.get("due_date"))
         subj_key = _norm_reconcile_text(updated.get("subject"))
         candidates = submission_groups.get((subj_key, due_obj.isoformat()), []) if due_obj else []
+        matched: List[Dict[str, Any]] = []
         if candidates:
-            tl_norm = _norm_reconcile_text(updated.get("title"))
+            tl_norm = _norm_reconcile_title(updated.get("title"), updated.get("subject"))
             tl_nums = set(re.findall(r"\d+", tl_norm))
-            matched = []
             for box in candidates:
-                box_norm = _norm_reconcile_text(box.get("title"))
+                box_norm = _norm_reconcile_title(box.get("title"), box.get("subject"))
                 box_nums = set(re.findall(r"\d+", box_norm))
-                if (box_nums and tl_nums and box_nums.issubset(tl_nums)) or (
-                    len(box_norm) >= 3 and (box_norm in tl_norm or tl_norm in box_norm)
+                if (box_nums and tl_nums and (box_nums.issubset(tl_nums) or tl_nums.issubset(box_nums))) or (
+                    len(box_norm) >= 3 and len(tl_norm) >= 3 and (box_norm in tl_norm or tl_norm in box_norm)
                 ):
                     matched.append(box)
-            target_boxes = matched if matched else candidates
-            all_submitted = all(_cfg_bool(b.get("submitted", False)) for b in target_boxes)
+        if matched:
+            all_submitted = all(_cfg_bool(b.get("submitted", False)) for b in matched)
             updated["submission_verified"] = True
             if all_submitted:
                 updated["submitted"] = True
-        elif "submission_verified" not in updated:
+            else:
+                unsubmitted_boxes = [b for b in matched if not _cfg_bool(b.get("submitted", False))]
+                if unsubmitted_boxes and all(_norm_text(b.get("external_id")) for b in unsubmitted_boxes):
+                    updated["reconciled_external_ids"] = list(
+                        dict.fromkeys(_norm_text(b.get("external_id")) for b in unsubmitted_boxes)
+                    )
+        elif candidates or "submission_verified" not in updated:
             updated["submission_verified"] = False
         out.append(updated)
     return out
@@ -1226,6 +1266,11 @@ def build_desired_events(
         subject = _norm_text(item.get("subject"))
         submitted = _cfg_bool(item.get("submitted", False))
         unverified_timeline = (raw_source == "loilo_timeline") and (not _cfg_bool(item.get("submission_verified", False)))
+        unverified_submission = (
+            raw_source == "loilo_submission"
+            and "submission_verified" in item
+            and not _cfg_bool(item.get("submission_verified", False))
+        )
         due_time = _parse_hhmm(item.get("due_time"))
         url = _norm_text(item.get("url"))
         details = _norm_text(item.get("details") or item.get("notes") or item.get("note"))
@@ -1473,15 +1518,25 @@ def build_desired_events(
                     f"{_stable_hash(source, subject, _normalize_for_fuzzy(clean_title))}"
                 )
                 overdue_stable = False
-            is_muted_overdue = bool(
+            reconciled_ext_slugs = [
+                _slug_id(_norm_text(x))
+                for x in _as_list(item.get("reconciled_external_ids"))
+                if _norm_text(x)
+            ]
+            is_reconciled_muted = bool(
                 muted_sync_ids
-                and (
-                    sync_id in muted_sync_ids
-                    or overdue_sync_id in muted_sync_ids
-                    or (ext_slug and ext_slug in muted_sync_ids)
+                and reconciled_ext_slugs
+                and all(
+                    _is_sync_id_muted(f"{source}:assignment:{r_slug}", muted_sync_ids, r_slug)
+                    for r_slug in reconciled_ext_slugs
                 )
             )
-            if is_muted_overdue or (unverified_timeline and not submitted):
+            is_muted_overdue = (
+                _is_sync_id_muted(sync_id, muted_sync_ids, ext_slug)
+                or _is_sync_id_muted(overdue_sync_id, muted_sync_ids, ext_slug)
+                or is_reconciled_muted
+            )
+            if is_muted_overdue or ((unverified_timeline or unverified_submission) and not submitted):
                 continue
             overdue_summary = (
                 f"{status_prefix}[遅れ]{tag} {subj_part}{clean_title}"
@@ -1542,7 +1597,7 @@ def build_desired_events(
                     existing_overdue_sid = _find_fuzzy_existing_match(
                         overdue_ev, existing_index, claimed_sync_ids, fuzzy_threshold
                     )
-            if existing_overdue_sid and existing_overdue_sid in muted_sync_ids:
+            if existing_overdue_sid and _is_sync_id_muted(existing_overdue_sid, muted_sync_ids):
                 continue
 
             # Create a single all-day carryover event on run_date for unsubmitted
