@@ -16,6 +16,7 @@ const {
   loadSyncWindowPastDays,
   parseLoiLoActiveBoxes,
   parseLoiLoRecentSubmissionBoxes,
+  detectLoiLoBoxSubmitted,
   isRecentTimelineEntry,
   parseTimelineDateMs,
   sortOcrCandidatesNewestFirst,
@@ -1595,4 +1596,67 @@ test('review-fix: startLocalProxyRelay SNI handling for IP/domain TLS proxy and 
     if (relayIp) await relayIp.close();
     if (relayDom) await relayDom.close();
   }
+});
+
+test('detectLoiLoBoxSubmitted handles normalized name containment, 3-line lookahead, unshared UI signals, and unloaded detail', () => {
+  // 1. Attendance number prefix + whitespace difference + timestamp on line +3
+  const detailLookahead = [
+    '12 山田 太郎',
+    'プリント60',
+    '提出カード',
+    '2026/12/16 18:20',
+  ].join('\n');
+  assert.equal(
+    detectLoiLoBoxSubmitted(detailLookahead, '山田太郎', { isClosed: true, detailLoaded: true }),
+    true
+  );
+
+  // 2. Same-line timestamp after student name
+  assert.equal(
+    detectLoiLoBoxSubmitted('12 山田太郎 12月16日 17:05', '山田 太郎', { isClosed: true, detailLoaded: true }),
+    true
+  );
+
+  // 3. Unshared box (回答共有OFF) UI signals even when studentName is empty
+  assert.equal(
+    detectLoiLoBoxSubmitted('あなたの提出\nカード1\n提出を取り消す', '', { isClosed: true, detailLoaded: true }),
+    true
+  );
+  assert.equal(
+    detectLoiLoBoxSubmitted('あなたの提出\n再提出', '', { isClosed: true, detailLoaded: true }),
+    true
+  );
+  assert.equal(
+    detectLoiLoBoxSubmitted('あなたの提出\n提出済', '', { isClosed: true, detailLoaded: true }),
+    true
+  );
+
+  // 4. Unsubmitted box must stay false
+  assert.equal(
+    detectLoiLoBoxSubmitted('あなたの提出\n未提出\n12 山田太郎\n未提出', '山田太郎', {
+      isClosed: true,
+      detailLoaded: true,
+    }),
+    false
+  );
+
+  // 5. Closed box with unloaded detail must return false (and ignores course badge)
+  assert.equal(
+    detectLoiLoBoxSubmitted('提出を取り消す', '山田太郎', {
+      isClosed: true,
+      badge: '論理・表現Ⅰ 提出済',
+      detailLoaded: false,
+    }),
+    false
+  );
+
+  // 6. Open box still respects course badge fallback
+  assert.equal(
+    detectLoiLoBoxSubmitted('', '', {
+      isClosed: false,
+      badge: '論理・表現Ⅰ 提出済',
+      detailLoaded: false,
+    }),
+    true
+  );
 });

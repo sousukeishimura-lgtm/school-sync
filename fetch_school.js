@@ -291,6 +291,63 @@ function parseLoiLoRecentSubmissionBoxes(
   return [...active, ...closed];
 }
 
+const LOILO_SUBMITTED_DETAIL_RE =
+  /(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|\d{1,2}月\d{1,2}日|\d{1,2}\/\d{1,2}|\d{1,2}:\d{2}|提出済|提出完了|再提出|提出を取り消す)/;
+const LOILO_STRONG_SELF_SUBMITTED_LINE_RE = /^(?:提出を取り消す|提出取り消し|再提出(?:する)?)$/;
+const LOILO_STATUS_SUBMITTED_LINE_RE = /^(?:提出済(?:み)?|提出完了)$/;
+const LOILO_UNSUBMITTED_LINE_RE = /^未提出$/;
+
+function detectLoiLoBoxSubmitted(
+  detailMain,
+  studentName,
+  { isClosed = false, badge = '', detailLoaded = true } = {}
+) {
+  if (!isClosed && /提出済/.test(String(badge || '')) && !/募集中/.test(String(badge || ''))) {
+    return true;
+  }
+  if (!detailLoaded || !detailMain) {
+    return false;
+  }
+
+  const lines = String(detailMain)
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) {
+    return false;
+  }
+
+  const normStudent = String(studentName || '').replace(/[\s\u3000]+/g, '');
+  if (normStudent.length >= 2) {
+    for (let i = 0; i < lines.length; i++) {
+      const normLine = lines[i].replace(/[\s\u3000]+/g, '');
+      if (!normLine.includes(normStudent)) continue;
+      const sameLineRest = normLine.replace(normStudent, '');
+      if (LOILO_SUBMITTED_DETAIL_RE.test(sameLineRest)) {
+        return true;
+      }
+      const maxCheck = Math.min(lines.length - 1, i + 3);
+      for (let j = i + 1; j <= maxCheck; j++) {
+        if (LOILO_UNSUBMITTED_LINE_RE.test(lines[j])) break;
+        if (LOILO_SUBMITTED_DETAIL_RE.test(lines[j])) {
+          return true;
+        }
+      }
+    }
+  }
+
+  if (lines.some((l) => LOILO_STRONG_SELF_SUBMITTED_LINE_RE.test(l))) {
+    return true;
+  }
+  if (
+    !lines.some((l) => LOILO_UNSUBMITTED_LINE_RE.test(l)) &&
+    lines.some((l) => LOILO_STATUS_SUBMITTED_LINE_RE.test(l))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isValidUtcYmd(y, month, day) {
   if (!Number.isInteger(y) || month < 1 || month > 12 || day < 1 || day > 31) return false;
   const d = new Date(Date.UTC(y, month - 1, day));
@@ -1983,48 +2040,66 @@ async function fetchLoilo(page, context, creds, options = {}) {
             );
             if (subTab) {
               subTab.click();
-              await wait(450);
+              for (let w = 0; w < 6; w++) {
+                await wait(100);
+                if (!/\/_\/\d+\/submissions\/\d+/.test(location.href)) break;
+              }
+              await wait(250);
             }
-            const boxEl = Array.from(document.querySelectorAll('div, span, p, a, button, li')).find(
+            const beforeUrl = location.href;
+            const candidates = Array.from(document.querySelectorAll('div, span, p, a, button, li')).filter(
               (el) =>
-                el.children.length === 0 &&
                 el.offsetParent !== null &&
-                !el.closest('.courseListItem, .courseMenu, .courseMenuTab') &&
-                el.textContent &&
-                el.textContent.trim() === targetTitle
+                !el.closest('.courseListItem, .courseMenu, .courseMenuTab')
             );
+            const boxEl =
+              candidates.find(
+                (el) =>
+                  el.children.length === 0 &&
+                  el.textContent &&
+                  el.textContent.trim() === targetTitle
+              ) ||
+              candidates.find(
+                (el) => el.innerText && el.innerText.trim() === targetTitle
+              );
+            let navigated = false;
             if (boxEl) {
               boxEl.click();
-              await wait(650);
+              for (let w = 0; w < 15; w++) {
+                await wait(100);
+                if (
+                  /\/_\/\d+\/submissions\/\d+/.test(location.href) &&
+                  location.href !== beforeUrl
+                ) {
+                  navigated = true;
+                  break;
+                }
+              }
+              if (navigated) {
+                await wait(250);
+              }
             }
             return {
               url: location.href,
               body: document.body ? document.body.innerText : '',
+              navigated,
             };
           },
           { targetTitle: box.title, tabSel: SELECTORS.LOILO.COURSE_MENU_TAB }
         );
 
-        const subMatch = (boxDetail.url || '').match(/\/_\/(\d+)\/submissions\/(\d+)/);
+        const subMatch = boxDetail.navigated
+          ? (boxDetail.url || '').match(/\/_\/(\d+)\/submissions\/(\d+)/)
+          : null;
+        const detailLoaded = Boolean(subMatch);
         const externalId = subMatch ? `${subMatch[1]}-sub-${subMatch[2]}` : '';
-        const detailMain = extractLoiLoMainArea(boxDetail.body);
+        const detailMain = detailLoaded ? extractLoiLoMainArea(boxDetail.body) : '';
 
-        let submitted = !box.is_closed && /提出済/.test(meta.badge) && !/募集中/.test(meta.badge);
-        if (!submitted && result.student_name) {
-          const lines = detailMain
-            .split('\n')
-            .map((l) => l.trim())
-            .filter(Boolean);
-          const nameIdx = lines.findIndex(
-            (l) => l.replace(/\s+/g, '') === result.student_name.replace(/\s+/g, '')
-          );
-          if (nameIdx >= 0 && nameIdx + 1 < lines.length) {
-            const nextLine = lines[nameIdx + 1];
-            if (/\d{1,2}月\d{1,2}日|\d{1,2}:\d{2}|提出済|提出完了/.test(nextLine)) {
-              submitted = true;
-            }
-          }
-        }
+        const submitted = detectLoiLoBoxSubmitted(detailMain, result.student_name, {
+          isClosed: Boolean(box.is_closed),
+          badge: meta.badge,
+          detailLoaded,
+        });
 
         result.active_submissions.push({
           course: meta.name,
@@ -2036,6 +2111,8 @@ async function fetchLoilo(page, context, creds, options = {}) {
           url: boxDetail.url,
           submitted,
           is_closed: Boolean(box.is_closed),
+          detail_loaded: detailLoaded,
+          ...(box.is_closed && !detailLoaded ? { submission_verified: false } : {}),
         });
       }
 
@@ -2903,6 +2980,7 @@ module.exports = {
   loadSyncWindowPastDays,
   parseLoiLoActiveBoxes,
   parseLoiLoRecentSubmissionBoxes,
+  detectLoiLoBoxSubmitted,
   isRecentTimelineEntry,
   parseTimelineDateMs,
   sortOcrCandidatesNewestFirst,

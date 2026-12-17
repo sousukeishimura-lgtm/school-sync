@@ -2292,6 +2292,104 @@ class TestSyncPlanner(unittest.TestCase):
         repo_cfg = json.loads((PROJECT_ROOT / "config.json").read_text(encoding="utf-8"))
         self.assertIn("loilo:assignment:13067406-sub-65", repo_cfg.get("muted_sync_ids") or [])
 
+    def test_p0p1_muted_namespace_existing_overdue_reconciled_mute_and_unverified_closed_box(self) -> None:
+        cfg = dict(
+            SAMPLE_CONFIG,
+            muted_sync_ids=["loilo:assignment:13067406-sub-65"],
+        )
+        muted_set = {"loilo:assignment:13067406-sub-65"}
+        self.assertTrue(sync_planner._is_sync_id_muted("loilo:assignment:13067406-sub-65", muted_set))
+        self.assertTrue(sync_planner._is_sync_id_muted("loilo:assignment-overdue:13067406-sub-65", muted_set))
+        self.assertTrue(sync_planner._is_sync_id_muted("loilo:assignment:other", muted_set, "13067406-sub-65"))
+        self.assertFalse(sync_planner._is_sync_id_muted("loilo:assignment-overdue:13067406-sub-99", muted_set))
+
+        # 1. Existing overdue event has :assignment-overdue: namespace while muted_sync_ids has :assignment:
+        existing_events = [
+            {
+                "id": "evt-muted-overdue",
+                "summary": "[遅れ][ロイロ課題] 論理・表現Ⅰ: 関係詞確認（2026-12-15締切）",
+                "start": {"date": "2026-12-16"},
+                "end": {"date": "2026-12-17"},
+                "description": (
+                    "取得元: ロイロノート\n\n"
+                    "[school-sync-id: loilo:assignment-overdue:13067406-sub-65]\n"
+                    "[school-sync-hash: oldhash00001]"
+                ),
+            },
+        ]
+        collected = {
+            "collected_at": "2026-12-17T07:00:00+09:00",
+            "run_date": "2026-12-17",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                # (a) Submission box with empty external_id that fuzzy-matches existing muted overdue event
+                {
+                    "source": "loilo_submission",
+                    "external_id": "",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "[ロイロ課題] 論理・表現Ⅰ: 関係詞確認",
+                    "due_date": "2026-12-15",
+                    "submitted": False,
+                    "url": "https://loilonote.app/_/13067406/submissions",
+                },
+                # (b) Muted submission box with external_id + timeline item with slightly different title
+                {
+                    "source": "loilo_submission",
+                    "external_id": "13067406-sub-65",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "[ロイロ課題] 論理・表現Ⅰ: 関係詞確認",
+                    "due_date": "2026-12-16",
+                    "submitted": False,
+                },
+                {
+                    "source": "loilo_timeline",
+                    "external_id": "",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "関係詞確認（授業後小テスト）",
+                    "due_date": "2026-12-16",
+                    "submitted": False,
+                },
+                # (c) Unmatched timeline item on same (subject, due_date) as (b)
+                {
+                    "source": "loilo_timeline",
+                    "external_id": "",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "L23 Exercises",
+                    "due_date": "2026-12-16",
+                    "submitted": False,
+                },
+                # (d) Closed submission box whose detail failed to load (submission_verified=False)
+                {
+                    "source": "loilo_submission",
+                    "external_id": "",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "[ロイロ課題] 論理・表現Ⅰ: プリント61",
+                    "due_date": "2026-12-15",
+                    "submitted": False,
+                    "submission_verified": False,
+                },
+                # (e) Legitimate unsubmitted verified box MUST still create [遅れ]
+                {
+                    "source": "loilo_submission",
+                    "external_id": "13067406-sub-99",
+                    "subject": "論理・表現Ⅰ",
+                    "title": "[ロイロ課題] 論理・表現Ⅰ: 未提出課題99",
+                    "due_date": "2026-12-15",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan = sync_planner.compute_sync_plan(collected, existing_events, cfg)
+        overdue_acts = [a for a in plan["actions"] if ":assignment-overdue:" in a["sync_id"]]
+        main_acts = [a for a in plan["actions"] if ":assignment:" in a["sync_id"]]
+
+        # Only the legitimate unsubmitted box (e) creates [遅れ]
+        self.assertEqual([a["sync_id"] for a in overdue_acts], ["loilo:assignment-overdue:13067406-sub-99"])
+        # Unverified closed box (d) still keeps its normal due-date assignment event
+        self.assertTrue(any("プリント61" in a["summary"] for a in main_acts))
+
 
 if __name__ == "__main__":
     unittest.main()

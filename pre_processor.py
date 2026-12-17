@@ -708,38 +708,44 @@ def extract_items_from_raw(
             if not title:
                 continue
             due_date, due_time, stable_note = _extract_due_from_deadline(sub, base_date)
+            sub_unverified = (
+                ("submission_verified" in sub and not _cfg_bool(sub.get("submission_verified")))
+                or (_cfg_bool(sub.get("is_closed")) and sub.get("detail_loaded") is False)
+            )
             if due_date:
                 clean_title = re.sub(r"^\[ロイロ課題\]\s*", "", title).strip()
                 clean_title = normalize_subject(clean_title, alias_map)
                 clean_title = strip_subject_prefix(clean_title, subject)
                 full_title = f"[ロイロ課題] {subject}: {clean_title}" if subject else f"[ロイロ課題] {clean_title}"
-                bypassed_assignments.append(
-                    {
-                        "source": "loilo_submission",
-                        "external_id": str(sub.get("external_id") or sub.get("id") or ""),
-                        "subject": subject,
-                        "title": full_title,
-                        "due_date": due_date,
-                        "due_time": due_time,
-                        "submitted": _cfg_bool(sub.get("submitted", False)),
-                        "url": str(sub.get("url") or ""),
-                        "details": stable_note,
-                    }
-                )
+                bypass_item: dict[str, Any] = {
+                    "source": "loilo_submission",
+                    "external_id": str(sub.get("external_id") or sub.get("id") or ""),
+                    "subject": subject,
+                    "title": full_title,
+                    "due_date": due_date,
+                    "due_time": due_time,
+                    "submitted": _cfg_bool(sub.get("submitted", False)),
+                    "url": str(sub.get("url") or ""),
+                    "details": stable_note,
+                }
+                if sub_unverified:
+                    bypass_item["submission_verified"] = False
+                bypassed_assignments.append(bypass_item)
             else:
-                unstructured_items.append(
-                    {
-                        "source": "loilo_submission",
-                        "subject": subject,
-                        "posted_at": "",
-                        "external_id": str(sub.get("external_id") or sub.get("id") or ""),
-                        "url": str(sub.get("url") or ""),
-                        "submitted": _cfg_bool(sub.get("submitted", False)),
-                        "is_ocr_only": False,
-                        "ocr_conf": None,
-                        "text": f"提出箱: {title} / 締切表記: {stable_note}",
-                    }
-                )
+                unstruct_item: dict[str, Any] = {
+                    "source": "loilo_submission",
+                    "subject": subject,
+                    "posted_at": "",
+                    "external_id": str(sub.get("external_id") or sub.get("id") or ""),
+                    "url": str(sub.get("url") or ""),
+                    "submitted": _cfg_bool(sub.get("submitted", False)),
+                    "is_ocr_only": False,
+                    "ocr_conf": None,
+                    "text": f"提出箱: {title} / 締切表記: {stable_note}",
+                }
+                if sub_unverified:
+                    unstruct_item["submission_verified"] = False
+                unstructured_items.append(unstruct_item)
 
         for course_tl in loilo.get("recent_timeline") or []:
             if not isinstance(course_tl, dict):
@@ -773,38 +779,44 @@ def extract_items_from_raw(
                 if not title:
                     continue
                 due_date, due_time, stable_note = _extract_due_from_deadline(sub, base_date)
+                sub_unverified = (
+                    ("submission_verified" in sub and not _cfg_bool(sub.get("submission_verified")))
+                    or (_cfg_bool(sub.get("is_closed")) and sub.get("detail_loaded") is False)
+                )
                 if due_date:
                     clean_title = re.sub(r"^\[ロイロ課題\]\s*", "", title).strip()
                     clean_title = normalize_subject(clean_title, alias_map)
                     clean_title = strip_subject_prefix(clean_title, subject)
                     full_title = f"[ロイロ課題] {subject}: {clean_title}" if subject else f"[ロイロ課題] {clean_title}"
-                    bypassed_assignments.append(
-                        {
-                            "source": "loilo_submission",
-                            "external_id": str(sub.get("external_id") or sub.get("id") or ""),
-                            "subject": subject,
-                            "title": full_title,
-                            "due_date": due_date,
-                            "due_time": due_time,
-                            "submitted": _cfg_bool(sub.get("submitted", False)),
-                            "url": str(sub.get("url") or ""),
-                            "details": stable_note,
-                        }
-                    )
+                    bypass_item = {
+                        "source": "loilo_submission",
+                        "external_id": str(sub.get("external_id") or sub.get("id") or ""),
+                        "subject": subject,
+                        "title": full_title,
+                        "due_date": due_date,
+                        "due_time": due_time,
+                        "submitted": _cfg_bool(sub.get("submitted", False)),
+                        "url": str(sub.get("url") or ""),
+                        "details": stable_note,
+                    }
+                    if sub_unverified:
+                        bypass_item["submission_verified"] = False
+                    bypassed_assignments.append(bypass_item)
                 else:
-                    unstructured_items.append(
-                        {
-                            "source": "loilo_submission",
-                            "subject": subject,
-                            "posted_at": "",
-                            "external_id": str(sub.get("external_id") or sub.get("id") or ""),
-                            "url": str(sub.get("url") or ""),
-                            "submitted": _cfg_bool(sub.get("submitted", False)),
-                            "is_ocr_only": False,
-                            "ocr_conf": None,
-                            "text": f"提出箱: {title} / 締切表記: {stable_note}",
-                        }
-                    )
+                    unstruct_item = {
+                        "source": "loilo_submission",
+                        "subject": subject,
+                        "posted_at": "",
+                        "external_id": str(sub.get("external_id") or sub.get("id") or ""),
+                        "url": str(sub.get("url") or ""),
+                        "submitted": _cfg_bool(sub.get("submitted", False)),
+                        "is_ocr_only": False,
+                        "ocr_conf": None,
+                        "text": f"提出箱: {title} / 締切表記: {stable_note}",
+                    }
+                    if sub_unverified:
+                        unstruct_item["submission_verified"] = False
+                    unstructured_items.append(unstruct_item)
 
             for entry in course.get("timeline") or []:
                 if not isinstance(entry, dict):
@@ -984,8 +996,20 @@ def parse_ai_json_text(raw_text: str) -> dict[str, Any]:
     raise ValueError("AI output JSON must contain a 'results' list")
 
 
+_RECONCILE_TAG_PREFIX_RE = re.compile(
+    r"^(?:\[(?:提出済|遅れ|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)\]\s*)+"
+)
+
+
 def _norm_reconcile_text(value: Any) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")).strip()).lower()
+
+
+def _norm_reconcile_title(title: Any, subject: Any) -> str:
+    cleaned = _RECONCILE_TAG_PREFIX_RE.sub("", str(title or "").strip()).strip()
+    cleaned = strip_subject_prefix(cleaned, str(subject or "").strip())
+    cleaned = _RECONCILE_TAG_PREFIX_RE.sub("", cleaned).strip()
+    return _norm_reconcile_text(cleaned)
 
 
 def reconcile_timeline_assignments(assignments: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -997,6 +1021,8 @@ def reconcile_timeline_assignments(assignments: list[dict[str, Any]]) -> list[di
         src = str(item.get("source") or "").strip().lower()
         due = _valid_date_str(item.get("due_date"))
         if src != "loilo_submission" or not due:
+            continue
+        if "submission_verified" in item and not _cfg_bool(item.get("submission_verified")):
             continue
         subj_key = _norm_reconcile_text(item.get("subject"))
         submission_groups.setdefault((subj_key, due), []).append(item)
@@ -1014,22 +1040,28 @@ def reconcile_timeline_assignments(assignments: list[dict[str, Any]]) -> list[di
         due = _valid_date_str(updated.get("due_date"))
         subj_key = _norm_reconcile_text(updated.get("subject"))
         candidates = submission_groups.get((subj_key, due), []) if due else []
+        matched: list[dict[str, Any]] = []
         if candidates:
-            tl_norm = _norm_reconcile_text(updated.get("title"))
+            tl_norm = _norm_reconcile_title(updated.get("title"), updated.get("subject"))
             tl_nums = set(re.findall(r"\d+", tl_norm))
-            matched: list[dict[str, Any]] = []
             for box in candidates:
-                box_norm = _norm_reconcile_text(box.get("title"))
+                box_norm = _norm_reconcile_title(box.get("title"), box.get("subject"))
                 box_nums = set(re.findall(r"\d+", box_norm))
-                if (box_nums and tl_nums and box_nums.issubset(tl_nums)) or (
-                    len(box_norm) >= 3 and (box_norm in tl_norm or tl_norm in box_norm)
+                if (box_nums and tl_nums and (box_nums.issubset(tl_nums) or tl_nums.issubset(box_nums))) or (
+                    len(box_norm) >= 3 and len(tl_norm) >= 3 and (box_norm in tl_norm or tl_norm in box_norm)
                 ):
                     matched.append(box)
-            target_boxes = matched if matched else candidates
-            all_submitted = all(_cfg_bool(b.get("submitted", False)) for b in target_boxes)
+        if matched:
+            all_submitted = all(_cfg_bool(b.get("submitted", False)) for b in matched)
             updated["submission_verified"] = True
             if all_submitted:
                 updated["submitted"] = True
+            else:
+                unsubmitted_boxes = [b for b in matched if not _cfg_bool(b.get("submitted", False))]
+                if unsubmitted_boxes and all(str(b.get("external_id") or "").strip() for b in unsubmitted_boxes):
+                    updated["reconciled_external_ids"] = list(
+                        dict.fromkeys(str(b.get("external_id") or "").strip() for b in unsubmitted_boxes)
+                    )
         else:
             updated["submission_verified"] = False
         reconciled.append(updated)
@@ -1249,6 +1281,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "submitted": bool(item.get("submitted", False)),
             "is_ocr_only": item["is_ocr_only"],
             "ocr_conf": item["ocr_conf"],
+            **({"submission_verified": False} if "submission_verified" in item and not _cfg_bool(item.get("submission_verified")) else {}),
         }
 
     if not (cache_path.exists() and cache == loaded_cache):
@@ -1427,7 +1460,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     raw_ref_subj = str(ref_meta.get("subject") or "").strip()
                     fallback_subj = "" if raw_ref_subj in NON_SUBJECT_SECTIONS else raw_ref_subj
                     subject = normalize_subject(str(obj.get("subject") or fallback_subj).strip(), aliases)
-                    return {
+                    out_item: dict[str, Any] = {
                         "source": ref_meta["source"],
                         "external_id": str(ref_meta.get("external_id") or ""),
                         "subject": subject,
@@ -1438,6 +1471,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
                         "url": str(ref_meta.get("url") or ""),
                         "details": details,
                     }
+                    if "submission_verified" in ref_meta and not _cfg_bool(ref_meta.get("submission_verified")):
+                        out_item["submission_verified"] = False
+                    return out_item
 
                 def enrich_event(obj: dict[str, Any]) -> dict[str, Any]:
                     tmp = apply_period_time(dict(obj), period_times)
