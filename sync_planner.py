@@ -277,6 +277,12 @@ def _normalize_for_fuzzy(title: Optional[str]) -> str:
     return full
 
 
+def _subjects_conflict(a: str, b: str) -> bool:
+    if not a or not b or a == b:
+        return False
+    return re.sub(r"科$", "", a) != re.sub(r"科$", "", b)
+
+
 def _strip_redundant_assignment_prefix(title: str, subject: str) -> str:
     out = _norm_text(title)
     out = re.sub(r"^(?:\[(?:提出済|遅れ|Classi課題|ロイロ課題|学校課題|Classi)\]\s*)+", "", out).strip()
@@ -539,7 +545,15 @@ def _index_existing_events(existing_events: List[Dict[str, Any]]) -> Dict[str, D
         is_all_day = "date" in start_obj and "dateTime" not in start_obj
         start_val = start_obj.get("date") if is_all_day else start_obj.get("dateTime")
         end_val = end_obj.get("date") if is_all_day else end_obj.get("dateTime")
-        event_date = start_val[:10] if isinstance(start_val, str) and len(start_val) >= 10 else None
+        if is_all_day:
+            event_date = start_val[:10] if isinstance(start_val, str) and len(start_val) >= 10 else None
+        else:
+            parsed_start = _parse_datetime_jst(start_val)
+            event_date = (
+                parsed_start.date().isoformat()
+                if parsed_start is not None
+                else (start_val[:10] if isinstance(start_val, str) and len(start_val) >= 10 else None)
+            )
         parts = sync_id.split(":", 2)
         fuzzy_parts = _split_subject_and_body_for_fuzzy(ev.get("summary"))
         entry = {
@@ -776,6 +790,8 @@ def _find_fuzzy_desired_match_index(
             continue
         d_norm, d_subj, d_body = _split_subject_and_body_for_fuzzy(d_summary)
         if not d_norm:
+            continue
+        if _subjects_conflict(cand_subj, d_subj):
             continue
         if cand_numbers != re.findall(r"\d+", d_norm):
             continue
@@ -1122,6 +1138,8 @@ def _find_fuzzy_existing_match(
     cand_all_day = bool(desired_ev.get("all_day"))
     cand_time = _extract_start_hhmm_jst(desired_ev.get("start"), cand_all_day)
     cand_numbers = re.findall(r"\d+", cand_norm)
+    cand_ext = desired_ev.get("external_id") or ""
+    cand_due = _extract_due_suffix(cand_summary) if desired_kind == "assignment-overdue" else ""
 
     if desired_kind == "assignment-overdue":
         max_day_delta = 14
@@ -1142,6 +1160,10 @@ def _find_fuzzy_existing_match(
         if desired_kind != "event" and ex_family != desired_family:
             continue
         ex_summary = ex.get("summary") or ""
+        if cand_due:
+            ex_due = _extract_due_suffix(ex_summary)
+            if ex_due and cand_due != ex_due:
+                continue
         ex_is_notice_tag = (
             ex["is_notice_tag"]
             if "is_notice_tag" in ex
@@ -1159,6 +1181,15 @@ def _find_fuzzy_existing_match(
         ex_date = ex["parsed_date"] if "parsed_date" in ex else _parse_date(ex.get("date"))
         if not ex_date or abs((ex_date - cand_date).days) > max_day_delta:
             continue
+        ex_ext = ex.get("external_id") or ""
+        if (
+            desired_kind in ("assignment", "assignment-notice", "assignment-overdue")
+            and cand_ext
+            and ex_ext
+            and cand_ext != ex_ext
+            and ex_date != cand_date
+        ):
+            continue
         ex_all_day = bool(ex.get("all_day"))
         ex_time = (
             ex["start_hhmm"]
@@ -1169,6 +1200,8 @@ def _find_fuzzy_existing_match(
             continue
         ex_norm, ex_subj, ex_body = ex.get("fuzzy_parts") or _split_subject_and_body_for_fuzzy(ex_summary)
         if not ex_norm:
+            continue
+        if _subjects_conflict(cand_subj, ex_subj):
             continue
 
         # Titles differing only in numbers (Print60 vs Print61) are
@@ -1238,7 +1271,13 @@ def build_desired_events(
 
     raw_assignments = _reconcile_timeline_assignments(_as_list(collected.get("assignments")))
     # Process stable-ID assignments (external_id / canonical URL) before ID-less items
-    # so desired-level fuzzy dedup always prioritizes stable IDs.
+    # so desired-level fuzzy dedup always prioritizes stable IDs; among stable IDs,
+    # process items already present in existing_index first so new items cannot hijack them.
+    existing_assignment_ext_ids = {
+        ex.get("external_id")
+        for ex in existing_index.values()
+        if ex.get("kind") == "assignment" and ex.get("external_id")
+    }
     assignments = sorted(
         raw_assignments,
         key=lambda x: (
@@ -1247,7 +1286,13 @@ def build_desired_events(
                 _norm_text(x.get("external_id"))
                 or extract_url_stable_id(_norm_text(x.get("url")))
             )
-            else 1
+            else 1,
+            0
+            if (
+                _norm_text(x.get("external_id"))
+                and _slug_id(_norm_text(x.get("external_id"))) in existing_assignment_ext_ids
+            )
+            else 1,
         ),
     )
     valid_assignments_for_digest: List[Dict[str, Any]] = []
@@ -1471,20 +1516,31 @@ def build_desired_events(
                         notice_ev = _rebind_sync_id(notice_ev, existing_notice_sid)
                     cur_ex = existing_index.get(existing_notice_sid)
                     # If a deadline moved earlier so the new notice date is in the past,
-                    # suppress past-date replace and update the existing notice in place.
+                    # suppress past-date replace and update the existing notice in place,
+                    # unless the existing notice sits after the new deadline (move to today).
                     if cur_ex and notice_date_obj < collected_dt.date() and cur_ex.get("all_day"):
+                        cur_ex_date = cur_ex.get("parsed_date") or _parse_date(cur_ex.get("date") or cur_ex.get("start"))
+                        if cur_ex_date and cur_ex_date > due_date_obj:
+                            target_notice_date = collected_dt.date()
+                            keep_start = target_notice_date.isoformat()
+                            keep_end = (target_notice_date + dt.timedelta(days=1)).isoformat()
+                            keep_target = keep_start
+                        else:
+                            keep_start = cur_ex["start"]
+                            keep_end = cur_ex["end"]
+                            keep_target = cur_ex.get("date") or cur_ex["start"]
                         notice_ev = _make_desired_event(
                             sync_id=notice_ev["sync_id"],
                             summary=notice_ev["summary"],
                             body_lines=notice_ev["_body_lines"],
                             all_day=True,
-                            start=cur_ex["start"],
-                            end=cur_ex["end"],
+                            start=keep_start,
+                            end=keep_end,
                             color_id=notice_ev["color_id"],
                             has_stable_id=notice_ev["has_stable_id"],
                             source=notice_ev["source"],
                             kind=notice_ev["kind"],
-                            target_date=cur_ex.get("date") or cur_ex["start"],
+                            target_date=keep_target,
                             external_id=notice_ev.get("external_id", ""),
                         )
                 _claim_desired_event(
@@ -2117,6 +2173,7 @@ def compute_sync_plan(
         ev_all_day = bool(ev.get("all_day"))
         ev_time = _extract_start_hhmm_jst(ev.get("start"), ev_all_day)
         ev_numbers = re.findall(r"\d+", cand_norm)
+        ev_due = _extract_due_suffix(ev_summary) if ev_kind == "assignment-overdue" else ""
 
         for ex_sid, ex in existing_map.items():
             if ex_sid in desired_sync_ids or not _is_hash_sync_id(ex_sid):
@@ -2127,6 +2184,10 @@ def compute_sync_plan(
                 continue
             if (ex.get("date") or "") != cand_date:
                 continue
+            if ev_due:
+                ex_due = _extract_due_suffix(ex.get("summary"))
+                if ex_due and ev_due != ex_due:
+                    continue
             if bool(ex.get("is_notice_tag")) != ev_is_notice:
                 continue
             if bool(ex.get("is_overdue_tag")) != ev_is_overdue:
@@ -2138,6 +2199,8 @@ def compute_sync_plan(
                 continue
             ex_norm, ex_subj, ex_body = ex.get("fuzzy_parts") or _split_subject_and_body_for_fuzzy(ex.get("summary"))
             if not ex_norm:
+                continue
+            if _subjects_conflict(cand_subj, ex_subj):
                 continue
             if (ex.get("numbers") if "numbers" in ex else re.findall(r"\d+", ex_norm)) != ev_numbers:
                 continue

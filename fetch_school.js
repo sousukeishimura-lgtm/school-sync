@@ -18,12 +18,12 @@ const URLS = {
   CLASSI_HOME: 'https://platform.classi.jp/',
   CLASSI_SECTIONS: [
     ['notification', 'https://platform.classi.jp/notification', 1800, 3500],
+    ['calendar_todo', 'https://platform.classi.jp/calendar/#/todo', 2000, 2000],
+    ['message', 'https://platform.classi.jp/message', 1800, 1500],
     ['questionnaire', 'https://platform.classi.jp/questionnaire#/', 1800, 1500],
     ['webtest', 'https://platform.classi.jp/webtest/#/exam', 1800, 1500],
     ['training', 'https://training.classi.jp/student/', 2200, 2000],
     ['mokuroku', 'https://mokuroku.classi.jp/', 2200, 2000],
-    ['calendar_todo', 'https://platform.classi.jp/calendar/#/todo', 2000, 2000],
-    ['message', 'https://platform.classi.jp/message', 1800, 1500],
   ],
   CLASSI_GROUP2: 'https://platform.classi.jp/group2/',
   LOILO_HOME: 'https://loilonote.app/_/',
@@ -121,9 +121,9 @@ function todayJstYmd() {
 function cleanClassiText(raw) {
   if (!raw) return '';
   let txt = String(raw);
-  const footerIdx = txt.indexOf('ヘルプページ');
+  const footerIdx = txt.lastIndexOf('ヘルプページ');
   if (footerIdx > 0) txt = txt.slice(0, footerIdx);
-  const copyrightIdx = txt.indexOf('© Benesse');
+  const copyrightIdx = txt.lastIndexOf('© Benesse');
   if (copyrightIdx > 0) txt = txt.slice(0, copyrightIdx);
   return txt.replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
 }
@@ -175,6 +175,9 @@ function isLoiLoDeadlineLine(line) {
   );
 }
 
+const LOILO_CLOSED_DATE_HEADER_RE =
+  /^(\d{4})年(\d{1,2})月(\d{1,2})日(?:[(（][^）)]*[)）])?(?:\s*締切)?$/;
+
 function parseLoiLoActiveBoxes(subText) {
   if (!subText) return [];
   const lines = subText
@@ -187,7 +190,7 @@ function parseLoiLoActiveBoxes(subText) {
   for (let i = startIdx + 1; i < lines.length; i++) {
     const line = lines[i];
     if (line.includes('募集中の提出箱はありません')) return [];
-    if (/^\d{4}年\d{1,2}月\d{1,2}日/.test(line)) break;
+    if (LOILO_CLOSED_DATE_HEADER_RE.test(line)) break;
     activeLines.push(line);
   }
   const boxes = [];
@@ -224,7 +227,7 @@ function parseLoiLoRecentSubmissionBoxes(
 
   const jstNow = new Date(nowDate.getTime() + 9 * 60 * 60 * 1000);
   const todayUtcMs = Date.UTC(jstNow.getUTCFullYear(), jstNow.getUTCMonth(), jstNow.getUTCDate());
-  const headerRe = /^(\d{4})年(\d{1,2})月(\d{1,2})日(?:[(（][^）)]*[)）])?(?:\s+(\d{1,2}:\d{2}))?(?:\s*締切)?$/;
+  const headerRe = LOILO_CLOSED_DATE_HEADER_RE;
   const seenTitles = new Set(active.map((b) => b.title));
   const closed = [];
 
@@ -293,20 +296,21 @@ function parseLoiLoRecentSubmissionBoxes(
 
 const LOILO_SUBMITTED_DETAIL_RE =
   /(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|\d{1,2}月\d{1,2}日|\d{1,2}\/\d{1,2}|\d{1,2}:\d{2}|提出済|提出完了|再提出|提出を取り消す)/;
+const LOILO_DEADLINE_NOISE_RE = /締切/;
 const LOILO_STRONG_SELF_SUBMITTED_LINE_RE = /^(?:提出を取り消す|提出取り消し|再提出(?:する)?)$/;
 const LOILO_STATUS_SUBMITTED_LINE_RE = /^(?:提出済(?:み)?|提出完了)$/;
-const LOILO_UNSUBMITTED_LINE_RE = /^未提出$/;
+const LOILO_UNSUBMITTED_LINE_RE = /^未提出(?:\b|\s|[(（]|$)/;
 
 function detectLoiLoBoxSubmitted(
   detailMain,
   studentName,
   { isClosed = false, badge = '', detailLoaded = true } = {}
 ) {
-  if (!isClosed && /提出済/.test(String(badge || '')) && !/募集中/.test(String(badge || ''))) {
-    return true;
-  }
+  const hasSubmittedBadge =
+    !isClosed && /提出済/.test(String(badge || '')) && !/募集中/.test(String(badge || ''));
+
   if (!detailLoaded || !detailMain) {
-    return false;
+    return hasSubmittedBadge;
   }
 
   const lines = String(detailMain)
@@ -314,8 +318,16 @@ function detectLoiLoBoxSubmitted(
     .map((l) => l.trim())
     .filter(Boolean);
   if (lines.length === 0) {
-    return false;
+    return hasSubmittedBadge;
   }
+
+  const hasUnsubmittedLine = lines.some((l) => LOILO_UNSUBMITTED_LINE_RE.test(l));
+  if (hasSubmittedBadge && !hasUnsubmittedLine) {
+    return true;
+  }
+
+  const isSubmittedEvidence = (text) =>
+    !LOILO_DEADLINE_NOISE_RE.test(text) && LOILO_SUBMITTED_DETAIL_RE.test(text);
 
   const normStudent = String(studentName || '').replace(/[\s\u3000]+/g, '');
   if (normStudent.length >= 2) {
@@ -323,13 +335,13 @@ function detectLoiLoBoxSubmitted(
       const normLine = lines[i].replace(/[\s\u3000]+/g, '');
       if (!normLine.includes(normStudent)) continue;
       const sameLineRest = normLine.replace(normStudent, '');
-      if (LOILO_SUBMITTED_DETAIL_RE.test(sameLineRest)) {
+      if (isSubmittedEvidence(sameLineRest)) {
         return true;
       }
       const maxCheck = Math.min(lines.length - 1, i + 3);
       for (let j = i + 1; j <= maxCheck; j++) {
         if (LOILO_UNSUBMITTED_LINE_RE.test(lines[j])) break;
-        if (LOILO_SUBMITTED_DETAIL_RE.test(lines[j])) {
+        if (isSubmittedEvidence(lines[j])) {
           return true;
         }
       }
@@ -340,7 +352,7 @@ function detectLoiLoBoxSubmitted(
     return true;
   }
   if (
-    !lines.some((l) => LOILO_UNSUBMITTED_LINE_RE.test(l)) &&
+    !hasUnsubmittedLine &&
     lines.some((l) => LOILO_STATUS_SUBMITTED_LINE_RE.test(l))
   ) {
     return true;
@@ -1603,6 +1615,7 @@ async function fetchClassi(page, creds, smokeOnly) {
     result.sections.home = { url: URLS.CLASSI_HOME, error: String(err.message || err) };
   }
   for (const [key, url, waitMs, maxChars] of URLS.CLASSI_SECTIONS) {
+    const isPlatformSection = urlHost(url) === 'platform.classi.jp';
     try {
       await navigateSettled(page, url, waitMs);
       const snap = await page.evaluate((limit) => {
@@ -1611,7 +1624,14 @@ async function fetchClassi(page, creds, smokeOnly) {
           text: (document.body?.innerText || '').slice(0, limit),
         };
       }, maxChars + 1500);
-      if (isClassiLoginUrl(snap.url)) {
+      if (isClassiLoginUrl(snap.url) || !isClassiHost(snap.url)) {
+        if (!isPlatformSection && isClassiLoginUrl(snap.url)) {
+          result.sections[key] = {
+            url: snap.url,
+            error: `Sub-service auth redirect at ${key}: ${snap.url}`,
+          };
+          continue;
+        }
         result.status = 'auth_required';
         result.logged_in = false;
         result.final_url = snap.url;
@@ -1664,7 +1684,7 @@ async function fetchClassi(page, creds, smokeOnly) {
       { moreText: SELECTORS.CLASSI.MORE_BUTTON_TEXT, linkSelector: SELECTORS.CLASSI.GROUP_LINK }
     );
 
-    if (isClassiLoginUrl(feedData.url)) {
+    if (isClassiLoginUrl(feedData.url) || !isClassiHost(feedData.url)) {
       result.status = 'auth_required';
       result.logged_in = false;
       result.final_url = feedData.url;
@@ -1960,7 +1980,8 @@ async function fetchLoilo(page, context, creds, options = {}) {
       courseResponseBuffers.clear();
       courseResponseBytes = 0;
       const meta = courseList.items[i];
-      const courseData = await page.evaluate(
+      try {
+        const courseData = await page.evaluate(
         async ({ idx, courseSel, tabSel }) => {
           const wait = (ms) => new Promise((r) => setTimeout(r, ms));
           const items = Array.from(document.querySelectorAll(courseSel));
@@ -2024,7 +2045,17 @@ async function fetchLoilo(page, context, creds, options = {}) {
         { idx: i, courseSel: SELECTORS.LOILO.COURSE_ITEM, tabSel: SELECTORS.LOILO.COURSE_MENU_TAB }
       );
 
-      if (!courseData || courseData.missing) continue;
+      if (!courseData || courseData.missing) {
+        const curUrl = typeof page.url === 'function' ? page.url() : '';
+        if (isLoiLoLoginUrl(curUrl)) {
+          result.status = 'auth_required';
+          result.logged_in = false;
+          result.final_url = curUrl;
+          result.detail = `Session expired during Loilo crawl (${curUrl}) (HEADLESS=false node fetch_school.js --login-loilo で再ログイン可能)`;
+          return result;
+        }
+        continue;
+      }
       result.visited_courses.push(meta.name);
 
       const subMain = extractLoiLoMainArea(courseData.subRaw);
@@ -2263,6 +2294,32 @@ async function fetchLoilo(page, context, creds, options = {}) {
           entries: recentLines,
         });
       }
+      } catch (courseErr) {
+        const curUrl = typeof page.url === 'function' ? page.url() : '';
+        if (isLoiLoLoginUrl(curUrl)) {
+          result.status = 'auth_required';
+          result.logged_in = false;
+          result.final_url = curUrl;
+          result.detail = `Session expired during Loilo crawl (${curUrl}) (HEADLESS=false node fetch_school.js --login-loilo で再ログイン可能)`;
+          return result;
+        }
+        const errMsg = String(courseErr && courseErr.message ? courseErr.message : courseErr);
+        console.error(`WARN: fetchLoilo course[${i}] failed; continuing (${errMsg})`);
+      }
+    }
+
+    if (result.visited_courses.length === 0) {
+      const curUrl = typeof page.url === 'function' ? page.url() : '';
+      if (isLoiLoLoginUrl(curUrl)) {
+        result.status = 'auth_required';
+        result.logged_in = false;
+        result.final_url = curUrl;
+        result.detail = `Session expired during Loilo crawl (${curUrl}) (HEADLESS=false node fetch_school.js --login-loilo で再ログイン可能)`;
+        return result;
+      }
+      result.status = 'error';
+      result.detail = '0科目しか巡回できませんでした（巡回中の画面遷移または要素消失）';
+      return result;
     }
 
     // 全科目巡回完了後、保持済み候補を投稿日時の新しい順（降順）にソートして上限付きで直列OCRを実行
@@ -2788,7 +2845,8 @@ function computeContentHash(classi, loilo) {
     .replace(/既読(?:\\n|\s)*\d+(?:\\n|\s)*人?/g, '既読')
     .replace(/未読[:：]?(?:\\n|\s)*\d+(?:\\n|\s)*件?/g, '未読')
     .replace(/\d+(?:\\n|\s)*件のコメント/g, 'コメント')
-    .replace(/閲覧数(?:\\n|\s)*\d+/g, '閲覧数');
+    .replace(/閲覧数(?:\\n|\s)*\d+/g, '閲覧数')
+    .replace(/\d+(?:秒|分|時間)前/g, '直前');
   return crypto.createHash('sha256').update(stableHashInput).digest('hex').slice(0, 16);
 }
 
@@ -3022,5 +3080,6 @@ module.exports = {
   shouldIgnoreHttpsErrors,
   startLocalProxyRelay,
   computeContentHash,
+  fetchClassi,
   fetchLoilo,
 };

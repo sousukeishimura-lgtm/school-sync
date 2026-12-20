@@ -14,6 +14,33 @@
 # with a misleading sign-in error.
 
 _agy_ensure_keyring() {
+  local _agy_lock_file="$HOME/.cache/agy-keyring.lock"
+  local _agy_locked=0
+  local _agy_body_rc=0
+
+  _agy_timeout_run() {
+    local _sec="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+      timeout -k 5 "$_sec" "$@"
+    elif command -v gtimeout >/dev/null 2>&1; then
+      gtimeout -k 5 "$_sec" "$@"
+    else
+      "$@"
+    fi
+  }
+
+  _agy_emit_err_tail() {
+    local _label="$1" _erc="$2" _raw="${3:-}" _tail=""
+    _tail="$(printf '%s' "$_raw" | tr '\r\n' '  ' | tail -c 300 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    if [ -n "$_tail" ]; then
+      echo "ensure-keyring: ${_label} failed (rc=${_erc}): ${_tail}" >&2
+    else
+      echo "ensure-keyring: ${_label} failed (rc=${_erc})" >&2
+    fi
+  }
+
+  _agy_ensure_keyring_body() {
   local _agy_bus_file="$HOME/.cache/agy-session-bus"
   local _agy_pass_file="$HOME/.config/agy-keyring-pass"
   local _agy_waited=0
@@ -66,15 +93,29 @@ _agy_ensure_keyring() {
       # Proxy is scoped to apt only; never exported to later children.
       local _http_p="${http_proxy:-${HTTP_PROXY:-${HTTPS_PROXY:-}}}"
       local _https_p="${https_proxy:-${HTTPS_PROXY:-${HTTP_PROXY:-}}}"
-      env http_proxy="$_http_p" https_proxy="$_https_p" \
+      local _apt_rc=0 _apt_err="" _apt_err_file="$HOME/.cache/agy-apt-err.$$"
+      mkdir -p "$HOME/.cache" 2>/dev/null || true
+      (umask 077; : > "$_apt_err_file") 2>/dev/null || true
+      _agy_timeout_run 300 env http_proxy="$_http_p" https_proxy="$_https_p" \
         apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=2 \
         -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
-        update -qq >/dev/null 2>&1 || true
-      env http_proxy="$_http_p" https_proxy="$_https_p" \
+        update -qq >/dev/null 2>"$_apt_err_file" || _apt_rc=$?
+      if [ "$_apt_rc" -ne 0 ]; then
+        _apt_err="$(cat "$_apt_err_file" 2>/dev/null || true)"
+        _agy_emit_err_tail "apt-get update" "$_apt_rc" "$_apt_err"
+      fi
+      _apt_rc=0
+      (umask 077; : > "$_apt_err_file") 2>/dev/null || true
+      _agy_timeout_run 300 env http_proxy="$_http_p" https_proxy="$_https_p" \
         DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 \
         -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
         install -y -qq gnome-keyring libsecret-tools dbus dbus-x11 \
-        >/dev/null 2>&1 || true
+        >/dev/null 2>"$_apt_err_file" || _apt_rc=$?
+      if [ "$_apt_rc" -ne 0 ]; then
+        _apt_err="$(cat "$_apt_err_file" 2>/dev/null || true)"
+        _agy_emit_err_tail "apt-get install" "$_apt_rc" "$_apt_err"
+      fi
+      rm -f "$_apt_err_file" 2>/dev/null || true
     fi
     if ! _agy_tools_present; then
       mkdir -p "$HOME/.cache"
@@ -121,7 +162,11 @@ _agy_ensure_keyring() {
     fi
     if ! _agy_bus_alive; then
       mkdir -p "$HOME/.cache"
-      DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --session --fork --print-address=1 2>/dev/null || true)"
+      local _dbus_rc=0 _dbus_err="" _dbus_err_file="$HOME/.cache/agy-dbus-err.$$"
+      (umask 077; : > "$_dbus_err_file") 2>/dev/null || true
+      DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --session --fork --print-address=1 2>"$_dbus_err_file")" || _dbus_rc=$?
+      _dbus_err="$(cat "$_dbus_err_file" 2>/dev/null || true)"
+      rm -f "$_dbus_err_file" 2>/dev/null || true
       export DBUS_SESSION_BUS_ADDRESS
       if [ -n "$DBUS_SESSION_BUS_ADDRESS" ]; then
         (
@@ -129,6 +174,10 @@ _agy_ensure_keyring() {
           printf '%s' "$DBUS_SESSION_BUS_ADDRESS" > "$_agy_bus_file.tmp.$$" \
             && mv -f "$_agy_bus_file.tmp.$$" "$_agy_bus_file"
         ) || rm -f "$_agy_bus_file.tmp.$$" 2>/dev/null || true
+      fi
+      if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] || ! _agy_bus_alive; then
+        _agy_emit_err_tail "dbus-daemon" "${_dbus_rc:-1}" "${_dbus_err:-DBUS_SESSION_BUS_ADDRESS is empty or unreachable}"
+        return 1
       fi
     fi
   fi
@@ -182,7 +231,15 @@ _agy_ensure_keyring() {
         _agy_kill_keyring
         ;;
     esac
-    cat "$_agy_pass_file" | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1 || true
+    local _gkd_rc=0 _gkd_err="" _gkd_err_file="$HOME/.cache/agy-gkd-err.$$"
+    mkdir -p "$HOME/.cache" 2>/dev/null || true
+    (umask 077; : > "$_gkd_err_file") 2>/dev/null || true
+    cat "$_agy_pass_file" | _agy_timeout_run 30 gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>"$_gkd_err_file" || _gkd_rc=$?
+    _gkd_err="$(cat "$_gkd_err_file" 2>/dev/null || true)"
+    rm -f "$_gkd_err_file" 2>/dev/null || true
+    if [ "$_gkd_rc" -ne 0 ]; then
+      _agy_emit_err_tail "gnome-keyring-daemon --unlock" "$_gkd_rc" "$_gkd_err"
+    fi
     _agy_waited=0
     while [ "$_agy_waited" -lt 10 ]; do
       if _agy_login_unlocked; then
@@ -195,9 +252,29 @@ _agy_ensure_keyring() {
 
   echo "ensure-keyring: login keyring did not unlock" >&2
   return 1
+  }
+
+  if command -v flock >/dev/null 2>&1; then
+    mkdir -p "$HOME/.cache" 2>/dev/null || true
+    if (umask 077; : >> "$_agy_lock_file") 2>/dev/null && exec 9>"$_agy_lock_file" 2>/dev/null; then
+      if flock -w "${AGY_KEYRING_LOCK_WAIT_SEC:-120}" 9; then
+        _agy_locked=1
+      else
+        exec 9>&- 2>/dev/null || true
+        echo "ensure-keyring: timed out waiting for keyring lock" >&2
+        return 1
+      fi
+    fi
+  fi
+
+  _agy_ensure_keyring_body || _agy_body_rc=$?
+  if [ "$_agy_locked" -eq 1 ]; then
+    exec 9>&- 2>/dev/null || true
+  fi
+  return "$_agy_body_rc"
 }
 
 _agy_rc=0
 _agy_ensure_keyring || _agy_rc=$?
-unset -f _agy_ensure_keyring _agy_tools_present _agy_generate_random_password _agy_kill_keyring _agy_bus_alive _agy_login_unlocked 2>/dev/null || true
+unset -f _agy_ensure_keyring _agy_ensure_keyring_body _agy_timeout_run _agy_emit_err_tail _agy_tools_present _agy_generate_random_password _agy_kill_keyring _agy_bus_alive _agy_login_unlocked 2>/dev/null || true
 return "$_agy_rc" 2>/dev/null || exit "$_agy_rc"

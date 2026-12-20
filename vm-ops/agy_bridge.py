@@ -33,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -250,30 +251,52 @@ def ensure_keyring_env(timeout_s=180, script_path=None):
     Returns (ok: bool, error: str | None). Does not swallow failures.
     """
     env_override = os.environ.get("AGY_KEYRING_SCRIPT")
+    explicit = False
     if script_path is not None:
         script = Path(script_path)
+        explicit = True
     elif env_override:
         script = Path(env_override)
+        explicit = True
     else:
         script = Path.home() / "workspace" / "school-daily" / "ensure-keyring.sh"
     if not script.exists():
+        if explicit:
+            return False, f"ensure-keyring.sh not found: {script}"
         return True, None
+    proc = None
     try:
-        out = subprocess.run(
+        proc = subprocess.Popen(
             ["bash", "-c", 'source "$1" >/dev/null && printf %s "$DBUS_SESSION_BUS_ADDRESS"', "--", str(script)],
-            capture_output=True, text=True, timeout=timeout_s,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
         )
+        stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
         return False, f"ensure-keyring.sh timed out after {timeout_s}s"
     except OSError as exc:
         return False, f"ensure-keyring.sh execution error: {exc}"
-    if out.returncode != 0:
-        err_detail = tail((out.stderr or "").strip(), 400)
-        msg = f"ensure-keyring.sh failed (rc={out.returncode})"
+    if proc.returncode != 0:
+        err_detail = tail((stderr or "").strip(), 400)
+        msg = f"ensure-keyring.sh failed (rc={proc.returncode})"
         if err_detail:
             msg = f"{msg}: {err_detail}"
         return False, msg
-    addr = (out.stdout or "").strip()
+    addr = (stdout or "").strip()
     if not addr:
         return False, "ensure-keyring.sh succeeded but DBUS_SESSION_BUS_ADDRESS is empty"
     os.environ["DBUS_SESSION_BUS_ADDRESS"] = addr

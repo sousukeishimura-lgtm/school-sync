@@ -1263,13 +1263,13 @@ class TestPreProcessor(unittest.TestCase):
         collected = self.root / "col_n.json"
         run_cli("prepare", "--raw", str(raw), "--cache", str(cache), "--config", str(self.config),
                 "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected))
-        notices = [{"title": f"連絡{i}", "note": f"要点{i}"} for i in range(15)]
+        notices = [{"title": f"連絡{i}", "note": f"要点{i}"} for i in range(25)]
         notices.append({"title": "連絡0", "note": "要点0"})  # duplicate
         ai_out.write_text(json.dumps({"results": [{"ref_id": 1, "assignments": [], "events": [], "notices": notices}]}), encoding="utf-8")
         run_cli("merge", "--meta", str(meta), "--ai-output", str(ai_out), "--cache", str(cache),
                 "--config", str(self.config), "--out-collected", str(collected))
         col = json.loads(collected.read_text(encoding="utf-8"))
-        self.assertEqual(len(col["notices"]), 15)
+        self.assertEqual(len(col["notices"]), 20)
 
     def test_audit_fix_stage2_corrupt_collected_in_summary_only_falls_back_to_prepare(self) -> None:
         import shutil
@@ -1670,6 +1670,82 @@ class TestPreProcessor(unittest.TestCase):
 
         # Unverified closed box does NOT verify timeline item
         self.assertFalse(by_title["詳細未取得課題"]["submission_verified"])
+
+    def test_audit_20261220_cache_includes_submission_verified_and_now_utc_to_jst(self) -> None:
+        # S-M7: cache key includes submission_verified so detail_loaded False -> True misses stale cache
+        raw_path = self.root / "raw_sv.json"
+        cache_path = self.root / "cache_sv.json"
+        ai_in = self.root / "ai_in_sv.json"
+        meta = self.root / "meta_sv.json"
+        ai_out = self.root / "ai_out_sv.json"
+        collected = self.root / "col_sv.json"
+
+        raw_obj = {
+            "run_date": "2026-12-20",
+            "classi": {"status": "ok", "sections": {}},
+            "loilo": {
+                "status": "ok",
+                "active_submissions": [
+                    {
+                        "course": "英語",
+                        "title": "課題X",
+                        "external_id": "sub-x",
+                        "deadline_text": "今日 12月18日まで",
+                        "submitted": False,
+                        "is_closed": True,
+                        "detail_loaded": False,
+                    }
+                ],
+                "recent_timeline": [],
+            },
+        }
+        raw_path.write_text(json.dumps(raw_obj, ensure_ascii=False), encoding="utf-8")
+        p1 = run_cli(
+            "prepare", "--raw", str(raw_path), "--cache", str(cache_path), "--config", str(self.config),
+            "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+            "--now", "2026-12-20T07:00:00+09:00",
+        )
+        self.assertTrue(json.loads(p1.stdout)["needs_ai"])
+        ai_out.write_text(
+            json.dumps({"results": [{"ref_id": 1, "assignments": [{"subject": "英語", "title": "課題X", "due_date": "2026-12-18", "submitted": False}], "events": [], "notices": []}]}),
+            encoding="utf-8",
+        )
+        run_cli(
+            "merge", "--meta", str(meta), "--ai-output", str(ai_out), "--cache", str(cache_path),
+            "--config", str(self.config), "--out-collected", str(collected),
+            "--now", "2026-12-20T07:00:00+09:00",
+        )
+        col1 = json.loads(collected.read_text(encoding="utf-8"))
+        self.assertIs(col1["assignments"][0].get("submission_verified"), False)
+
+        # Now detail_loaded succeeds (verified unsubmitted): must NOT hit stale unverified cache
+        raw_obj["loilo"]["active_submissions"][0]["detail_loaded"] = True
+        raw_path.write_text(json.dumps(raw_obj, ensure_ascii=False), encoding="utf-8")
+        p2 = run_cli(
+            "prepare", "--raw", str(raw_path), "--cache", str(cache_path), "--config", str(self.config),
+            "--out-input", str(ai_in), "--out-meta", str(meta), "--out-collected", str(collected),
+            "--now", "2026-12-20T07:00:00+09:00",
+        )
+        self.assertTrue(json.loads(p2.stdout)["needs_ai"])
+
+        # S-L1: --now with UTC (+00:00 and Z) converts to JST for evening_rollover_hour
+        col_utc = self.root / "col_utc.json"
+        col_utc.write_text(json.dumps({"assignments": [], "events": [], "notices": []}), encoding="utf-8")
+        # 2026-12-20T09:00:00Z == 2026-12-20T18:00:00+09:00 -> rollover to 2026-12-21
+        run_cli("refresh-summary", "--collected", str(col_utc), "--config", str(self.config), "--now", "2026-12-20T09:00:00Z")
+        refreshed = json.loads(col_utc.read_text(encoding="utf-8"))
+        self.assertEqual(refreshed["run_date"], "2026-12-20")
+        self.assertEqual(refreshed["summary_date"], "2026-12-21")
+        self.assertTrue(refreshed["collected_at"].endswith("+09:00"))
+
+        raw_chk = self.root / "raw_chk_utc.json"
+        raw_chk.write_text(json.dumps({"content_hash": "h1", "classi": {"status": "ok"}, "loilo": {"status": "ok"}}), encoding="utf-8")
+        st_chk = self.root / "st_chk_utc.json"
+        st_chk.write_text(json.dumps({"content_hash": "h1", "run_date": "2026-12-20", "summary_date": "2026-12-21"}), encoding="utf-8")
+        p_chk = run_cli("check-state", "--raw", str(raw_chk), "--last-state", str(st_chk), "--config", str(self.config), "--now", "2026-12-20T09:00:00+00:00")
+        chk_res = json.loads(p_chk.stdout)
+        self.assertEqual(chk_res["state"], "noop")
+        self.assertEqual(chk_res["summary_date"], "2026-12-21")
 
 
 if __name__ == "__main__":

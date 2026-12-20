@@ -692,6 +692,276 @@ class TestVmOps(unittest.TestCase):
             expected_auth = base64.b64encode(b"user@a:p@ss").decode("ascii")
             self.assertIn(f"Proxy-Authorization: Basic {expected_auth}", captured_hdrs[0])
 
+    def test_audit_20261220_ensure_keyring_dbus_fail_fast_and_locked_recovery_and_gkd_err(self) -> None:
+        # 1. dbus-daemon failure returns rc=1 immediately without 20s sleep loop and reports stderr tail
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home_dir = td_path / "home"
+            bin_dir = td_path / "bin"
+            home_dir.mkdir(parents=True)
+            bin_dir.mkdir(parents=True)
+            sleep_log = td_path / "sleep.log"
+            for tool, body in (
+                ("gnome-keyring-daemon", "#!/usr/bin/env bash\nexit 0\n"),
+                ("secret-tool", "#!/usr/bin/env bash\nexit 0\n"),
+                ("dbus-daemon", "#!/usr/bin/env bash\necho 'mock-dbus-boom' >&2\nexit 1\n"),
+                ("dbus-send", "#!/usr/bin/env bash\nexit 1\n"),
+                ("sleep", f"#!/usr/bin/env bash\necho \"$1\" >> \"{sleep_log}\"\nexit 0\n"),
+            ):
+                p = bin_dir / tool
+                p.write_text(body, encoding="utf-8")
+                p.chmod(0o755)
+
+            env = dict(os.environ)
+            env["HOME"] = str(home_dir)
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
+            res = subprocess.run(
+                ["bash", "-c", f'source "{ENSURE_KEYRING_PATH}"'],
+                env=env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("dbus-daemon failed", res.stderr)
+            self.assertIn("mock-dbus-boom", res.stderr)
+            self.assertFalse(sleep_log.exists(), msg="should fail fast without sleep loop")
+
+        # 2. Locked=true -> unlock succeeds via gnome-keyring-daemon --unlock -> returns 0
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home_dir = td_path / "home"
+            bin_dir = td_path / "bin"
+            home_dir.mkdir(parents=True)
+            bin_dir.mkdir(parents=True)
+            unlocked_flag = td_path / "unlocked.flag"
+            for tool, body in (
+                (
+                    "gnome-keyring-daemon",
+                    f"#!/usr/bin/env bash\ncat >/dev/null\ntouch \"{unlocked_flag}\"\nexit 0\n",
+                ),
+                ("secret-tool", "#!/usr/bin/env bash\nexit 0\n"),
+                ("dbus-daemon", "#!/usr/bin/env bash\necho 'unix:path=/tmp/mock-dbus-2'\n"),
+                (
+                    "dbus-send",
+                    f"#!/usr/bin/env bash\n"
+                    f"case \"$*\" in\n"
+                    f"  *ListNames*) exit 0 ;;\n"
+                    f"  *Collections*) echo 'object path \"/org/freedesktop/secrets/collection/login\"' ;;\n"
+                    f"  *Locked*)\n"
+                    f"    if [ -f \"{unlocked_flag}\" ]; then echo 'variant boolean false'; else echo 'variant boolean true'; fi ;;\n"
+                    f"esac\n"
+                    f"exit 0\n",
+                ),
+            ):
+                p = bin_dir / tool
+                p.write_text(body, encoding="utf-8")
+                p.chmod(0o755)
+
+            env = dict(os.environ)
+            env["HOME"] = str(home_dir)
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
+            res = subprocess.run(
+                ["bash", "-c", f'source "{ENSURE_KEYRING_PATH}"'],
+                env=env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertTrue(unlocked_flag.exists())
+
+        # 3. gnome-keyring-daemon --unlock fails -> stderr detail is surfaced and returns 1
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home_dir = td_path / "home"
+            bin_dir = td_path / "bin"
+            home_dir.mkdir(parents=True)
+            bin_dir.mkdir(parents=True)
+            for tool, body in (
+                (
+                    "gnome-keyring-daemon",
+                    "#!/usr/bin/env bash\ncat >/dev/null\necho 'mock-gkd-unlock-denied' >&2\nexit 1\n",
+                ),
+                ("secret-tool", "#!/usr/bin/env bash\nexit 0\n"),
+                ("dbus-daemon", "#!/usr/bin/env bash\necho 'unix:path=/tmp/mock-dbus-3'\n"),
+                (
+                    "dbus-send",
+                    "#!/usr/bin/env bash\n"
+                    "case \"$*\" in\n"
+                    "  *ListNames*) exit 0 ;;\n"
+                    "  *Collections*) echo 'object path \"/org/freedesktop/secrets/collection/login\"' ;;\n"
+                    "  *Locked*) echo 'variant boolean true' ;;\n"
+                    "esac\n"
+                    "exit 0\n",
+                ),
+                ("sleep", "#!/usr/bin/env bash\nexit 0\n"),
+            ):
+                p = bin_dir / tool
+                p.write_text(body, encoding="utf-8")
+                p.chmod(0o755)
+
+            env = dict(os.environ)
+            env["HOME"] = str(home_dir)
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
+            res = subprocess.run(
+                ["bash", "-c", f'source "{ENSURE_KEYRING_PATH}"'],
+                env=env, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("gnome-keyring-daemon --unlock failed", res.stderr)
+            self.assertIn("mock-gkd-unlock-denied", res.stderr)
+
+    def test_audit_20261220_agy_bridge_keyring_timeout_kills_pgroup_and_missing_explicit_script(self) -> None:
+        # 1. Explicit nonexistent AGY_KEYRING_SCRIPT must fail instead of returning (True, None)
+        orig_env = os.environ.get("AGY_KEYRING_SCRIPT")
+        try:
+            os.environ["AGY_KEYRING_SCRIPT"] = "/tmp/nonexistent_ensure_keyring_audit_test.sh"
+            ok, err = agy_bridge.ensure_keyring_env(timeout_s=5)
+            self.assertFalse(ok)
+            self.assertIn("not found", err or "")
+        finally:
+            if orig_env is None:
+                os.environ.pop("AGY_KEYRING_SCRIPT", None)
+            else:
+                os.environ["AGY_KEYRING_SCRIPT"] = orig_env
+
+        # 2. Timeout must kill the whole process group (no orphan child left alive)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            pid_file = td_path / "child.pid"
+            hang_script = td_path / "hang_keyring.sh"
+            hang_script.write_text(
+                f'sleep 30 &\necho $! > "{pid_file}"\nwait\n',
+                encoding="utf-8",
+            )
+            ok, err = agy_bridge.ensure_keyring_env(timeout_s=1, script_path=hang_script)
+            self.assertFalse(ok)
+            self.assertIn("timed out", err or "")
+            time.sleep(0.2)
+            self.assertTrue(pid_file.exists())
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            alive = True
+            try:
+                os.kill(child_pid, 0)
+            except OSError:
+                alive = False
+            if alive:
+                os.kill(child_pid, 9)
+            self.assertFalse(alive, msg=f"orphan child pid {child_pid} survived timeout")
+
+    def test_audit_20261220_stage2_transient_retry_ok_ai_failed_status_and_execute_plan_fail(self) -> None:
+        stage2_script = REPO_ROOT / "scripts" / "run_stage2_optimized.sh"
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = Path(td) / "repo"
+            data_dir = fake_repo / "data"
+            data_dir.mkdir(parents=True)
+            (fake_repo / "prompt.md").write_text("dummy prompt\n", encoding="utf-8")
+            (fake_repo / "config.json").write_text("{}\n", encoding="utf-8")
+            (data_dir / "raw_scrape.json").write_text("{}\n", encoding="utf-8")
+
+            fail_kr = fake_repo / "fail_keyring.sh"
+            fail_kr.write_text(
+                "echo 'ensure-keyring: mock failure' >&2\nreturn 1 2>/dev/null || exit 1\n",
+                encoding="utf-8",
+            )
+            hang_kr = fake_repo / "hang_keyring.sh"
+            hang_kr.write_text("sleep 30\n", encoding="utf-8")
+
+            (fake_repo / "pre_processor.py").write_text(
+                "import json, sys, pathlib\n"
+                "cmd = sys.argv[1]\n"
+                "if cmd == 'check-state':\n"
+                "    print(json.dumps({'state': 'needs_prepare'}))\n"
+                "elif cmd == 'prepare':\n"
+                "    out_in = sys.argv[sys.argv.index('--out-input') + 1]\n"
+                "    out_meta = sys.argv[sys.argv.index('--out-meta') + 1]\n"
+                "    out_col = sys.argv[sys.argv.index('--out-collected') + 1]\n"
+                "    pathlib.Path(out_in).write_text('{\"items\":[1]}')\n"
+                "    pathlib.Path(out_meta).write_text('{}')\n"
+                "    pathlib.Path(out_col).write_text('{}')\n"
+                "    print(json.dumps({'needs_ai': True, 'ai_input_chars': 12, 'batch_truncated': False}))\n"
+                "elif cmd == 'merge':\n"
+                "    print(json.dumps({'ai_partial_failure': False}))\n",
+                encoding="utf-8",
+            )
+            (fake_repo / "sync_planner.py").write_text(
+                "import json, sys, pathlib\n"
+                "if '--help' in sys.argv:\n"
+                "    print('usage: --execute-plan --print-window --record-synced --print-3lines')\n"
+                "elif '--print-window' in sys.argv:\n"
+                "    print(json.dumps({'existing_events_cmd': 'printf \"[]\" > data/existing_events.json'}))\n"
+                "elif '--execute-plan' in sys.argv:\n"
+                "    mode = pathlib.Path('data/sync_plan.json').read_text()\n"
+                "    if 'transient_ok' in mode:\n"
+                "        print('gcalendar update failed (attempt 1, retrying...)', file=sys.stderr)\n"
+                "        sys.exit(0)\n"
+                "    if 'exec_fail' in mode:\n"
+                "        print('gcalendar create error', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    sys.exit(0)\n"
+                "elif '--record-synced' in sys.argv:\n"
+                "    pathlib.Path('data/record_synced_called.txt').write_text('yes')\n"
+                "    print('ok')\n"
+                "elif '--print-3lines' in sys.argv:\n"
+                "    print('line1\\nline2\\nline3')\n"
+                "else:\n"
+                "    mode_f = pathlib.Path('data/test_mode.txt')\n"
+                "    mode = mode_f.read_text().strip() if mode_f.exists() else 'ok'\n"
+                "    pathlib.Path('data/sync_plan.json').write_text(mode)\n"
+                "    pathlib.Path('data/sync_commands.sh').write_text('#!/bin/sh\\nexit 0\\n')\n",
+                encoding="utf-8",
+            )
+
+            # Case 1: keyring fails (AI_FAILED=1) + --execute-plan recovers from transient error (rc=0)
+            # -> stage2 succeeds (rc=0), writes last_stage2_status.txt with sync_ok=1 & ai_failed=1,
+            #    does NOT call --record-synced.
+            (data_dir / "test_mode.txt").write_text("transient_ok", encoding="utf-8")
+            env1 = dict(os.environ)
+            env1["REPO_DIR"] = str(fake_repo)
+            env1["AGY_KEYRING_SCRIPT"] = str(fail_kr)
+            p1 = subprocess.run(
+                ["bash", str(stage2_script)],
+                env=env1, capture_output=True, text=True, timeout=20, check=False,
+            )
+            self.assertEqual(p1.returncode, 0, msg=p1.stderr)
+            self.assertFalse((data_dir / "record_synced_called.txt").exists())
+            status_file = data_dir / "last_stage2_status.txt"
+            self.assertTrue(status_file.exists())
+            self.assertEqual(status_file.stat().st_mode & 0o777, 0o600)
+            st1 = status_file.read_text(encoding="utf-8")
+            self.assertIn("sync_ok=1", st1)
+            self.assertIn("ai_failed=1", st1)
+            self.assertIn("ai_failed_reason=keyring_failed_rc_1", st1)
+            self.assertIn("substage=done", st1)
+
+            # Case 2: keyring timeout via AGY_KEYRING_TIMEOUT_SEC=1 records keyring_timeout
+            env2 = dict(os.environ)
+            env2["REPO_DIR"] = str(fake_repo)
+            env2["AGY_KEYRING_SCRIPT"] = str(hang_kr)
+            env2["AGY_KEYRING_TIMEOUT_SEC"] = "1"
+            p2 = subprocess.run(
+                ["bash", str(stage2_script)],
+                env=env2, capture_output=True, text=True, timeout=20, check=False,
+            )
+            self.assertEqual(p2.returncode, 0, msg=p2.stderr)
+            self.assertIn("timed out after 1s", p2.stderr)
+            st2 = status_file.read_text(encoding="utf-8")
+            self.assertIn("ai_failed_reason=keyring_timeout", st2)
+
+            # Case 3: --execute-plan fails (rc=1) -> stage2 exits non-zero,
+            #         --record-synced is NOT called, status records substage=sync_execute & sync_ok=0
+            (data_dir / "test_mode.txt").write_text("exec_fail", encoding="utf-8")
+            p3 = subprocess.run(
+                ["bash", str(stage2_script)],
+                env=env1, capture_output=True, text=True, timeout=20, check=False,
+            )
+            self.assertNotEqual(p3.returncode, 0)
+            self.assertFalse((data_dir / "record_synced_called.txt").exists())
+            st3 = status_file.read_text(encoding="utf-8")
+            self.assertIn("substage=sync_execute", st3)
+            self.assertIn("sync_ok=0", st3)
+
 
 if __name__ == "__main__":
     unittest.main()

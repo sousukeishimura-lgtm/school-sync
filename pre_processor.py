@@ -101,6 +101,18 @@ def now_jst() -> dt.datetime:
     return dt.datetime.now(JST)
 
 
+def parse_now_jst(now_str: str | None) -> dt.datetime:
+    if not now_str:
+        return now_jst()
+    raw = str(now_str).strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=JST)
+    return parsed.astimezone(JST)
+
+
 def compute_summary_date(now: dt.datetime, rollover_hour: int) -> str:
     target = now.date()
     if now.hour >= rollover_hour:
@@ -1080,9 +1092,7 @@ def cmd_check_state(args: argparse.Namespace) -> int:
         config = {}
 
     rollover = get_rollover_hour(config)
-    now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=JST)
+    now = parse_now_jst(args.now)
     cur_run_date = now.date().isoformat()
     summary_date = compute_summary_date(now, rollover)
 
@@ -1130,9 +1140,7 @@ def cmd_refresh_summary(args: argparse.Namespace) -> int:
     if not isinstance(col, dict) or not isinstance(col.get("assignments"), list):
         print("ERROR: collected.json not found or invalid", file=sys.stderr)
         return 1
-    now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=JST)
+    now = parse_now_jst(args.now)
     config = load_json_safe(Path(args.config), {}) if args.config else {}
     if not isinstance(config, dict):
         config = {}
@@ -1152,9 +1160,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     if not isinstance(config, dict):
         config = {}
     cache_path = Path(args.cache)
-    now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=JST)
+    now = parse_now_jst(args.now)
 
     ttl_days = max(1, _cfg_int(config.get("parsed_cache_ttl_days", DEFAULT_CACHE_TTL_DAYS), DEFAULT_CACHE_TTL_DAYS))
     max_items = max(1, _cfg_int(config.get("parsed_cache_max_items", DEFAULT_CACHE_MAX_ITEMS), DEFAULT_CACHE_MAX_ITEMS))
@@ -1199,7 +1205,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         item_hash = compute_item_hash(
             item["source"], item["subject"], item["text"], item.get("external_id", ""),
             str(item.get("posted_at", "")), str(item.get("url", "")),
-            str(item.get("submitted", "")), config_fingerprint,
+            str(item.get("submitted", "")), str(item.get("submission_verified", "")),
+            config_fingerprint,
         )
         if item_hash in seen_hashes:
             continue
@@ -1384,9 +1391,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
     if not isinstance(config, dict):
         config = {}
     cache_path = Path(args.cache)
-    now = dt.datetime.fromisoformat(args.now) if args.now else now_jst()
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=JST)
+    now = parse_now_jst(args.now)
 
     ttl_days = max(1, _cfg_int(config.get("parsed_cache_ttl_days", DEFAULT_CACHE_TTL_DAYS), DEFAULT_CACHE_TTL_DAYS))
     max_items = max(1, _cfg_int(config.get("parsed_cache_max_items", DEFAULT_CACHE_MAX_ITEMS), DEFAULT_CACHE_MAX_ITEMS))

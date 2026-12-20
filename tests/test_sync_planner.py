@@ -2390,6 +2390,217 @@ class TestSyncPlanner(unittest.TestCase):
         # Unverified closed box (d) still keeps its normal due-date assignment event
         self.assertTrue(any("プリント61" in a["summary"] for a in main_acts))
 
+    def test_audit_20261220_sync_logic_fixes_sh1_to_sh4_and_sm5(self) -> None:
+        # S-H1: _find_fuzzy_existing_match must NOT hijack a different external_id
+        existing_sh1 = [
+            {
+                "id": "gcal-sub-1",
+                "summary": "[ロイロ課題] 英語: プリント提出",
+                "start": {"date": "2026-12-20"},
+                "end": {"date": "2026-12-21"},
+                "colorId": "6",
+                "description": "x\n\n[school-sync-id: loilo:assignment:sub-1]\n[school-sync-hash: 111111111111]",
+            },
+        ]
+        collected_sh1 = {
+            "collected_at": "2026-12-19T07:00:00+09:00",
+            "run_date": "2026-12-19",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo_submission",
+                    "external_id": "sub-2",
+                    "subject": "英語",
+                    "title": "プリント提出",
+                    "due_date": "2026-12-21",
+                    "submitted": False,
+                },
+                {
+                    "source": "loilo_submission",
+                    "external_id": "sub-1",
+                    "subject": "英語",
+                    "title": "プリント提出",
+                    "due_date": "2026-12-20",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan_sh1 = sync_planner.compute_sync_plan(collected_sh1, existing_sh1, SAMPLE_CONFIG)
+        assign_acts = {a["sync_id"]: a["action"] for a in plan_sh1["actions"] if ":assignment:" in a["sync_id"]}
+        self.assertEqual(assign_acts.get("loilo:assignment:sub-2"), "create")
+        self.assertIn(assign_acts.get("loilo:assignment:sub-1"), ("update", "skip"))
+        self.assertFalse(any(sync_planner._is_hash_sync_id(sid) for sid in assign_acts))
+
+        # S-H2: _index_existing_events converts UTC dateTime to JST date (no off-by-1-day duplicate)
+        existing_sh2 = [
+            {
+                "id": "gcal-utc-1",
+                "summary": "[時間割変更] 1限 数学に変更",
+                "start": {"dateTime": "2026-12-19T23:50:00Z"},
+                "end": {"dateTime": "2026-12-20T00:35:00Z"},
+                "colorId": "2",
+                "description": "old\n\n[school-sync-id: classi_notification:event:evt-100:2026-12-20]\n[school-sync-hash: 000000000000]",
+            },
+            {
+                "id": "gcal-utc-2",
+                "summary": "[時間割変更] 2限 英語へ変更",
+                "start": {"dateTime": "2026-12-19T23:00:00Z"},
+                "end": {"dateTime": "2026-12-19T23:45:00Z"},
+                "colorId": "2",
+                "description": "old\n\n[school-sync-id: classi_home:event:abcdef012345]\n[school-sync-hash: 000000000000]",
+            },
+        ]
+        idx_sh2 = sync_planner._index_existing_events(existing_sh2)
+        self.assertEqual(idx_sh2["classi_notification:event:evt-100:2026-12-20"]["date"], "2026-12-20")
+        self.assertEqual(idx_sh2["classi_home:event:abcdef012345"]["date"], "2026-12-20")
+        collected_sh2 = {
+            "collected_at": "2026-12-20T07:00:00+09:00",
+            "run_date": "2026-12-20",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [],
+            "events": [
+                {
+                    "source": "classi_home",
+                    "external_id": "evt-100",
+                    "category": "時間割変更",
+                    "title": "1限 数学に変更",
+                    "date": "2026-12-20",
+                    "start_time": "08:50",
+                    "end_time": "09:35",
+                },
+                {
+                    "source": "classi_home",
+                    "category": "時間割変更",
+                    "title": "2限 英語に変更",
+                    "date": "2026-12-20",
+                    "start_time": "08:00",
+                    "end_time": "08:45",
+                },
+            ],
+            "notices": [],
+        }
+        plan_sh2 = sync_planner.compute_sync_plan(collected_sh2, existing_sh2, SAMPLE_CONFIG)
+        evt_acts = [a for a in plan_sh2["actions"] if ":event:" in a["sync_id"]]
+        self.assertEqual([a["action"] for a in evt_acts], ["update", "update"])
+
+        # S-H3: Different subjects with long identical body must NOT fuzzy-dedup or cross-delete
+        existing_sh3 = [
+            {
+                "id": "gcal-bio-hash",
+                "summary": "[ロイロ課題] 生物基礎: 授業ノートの写真提出",
+                "start": {"date": "2026-12-22"},
+                "end": {"date": "2026-12-23"},
+                "colorId": "6",
+                "description": "x\n\n[school-sync-id: loilo:assignment:a1b2c3d4e5f6]\n[school-sync-hash: 111111111111]",
+            },
+        ]
+        collected_sh3 = {
+            "collected_at": "2026-12-19T07:00:00+09:00",
+            "run_date": "2026-12-19",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo_submission",
+                    "external_id": "phys-1",
+                    "subject": "物理基礎",
+                    "title": "授業ノートの写真提出",
+                    "due_date": "2026-12-22",
+                    "submitted": False,
+                },
+                {
+                    "source": "loilo_timeline",
+                    "subject": "生物基礎",
+                    "title": "授業ノートの写真提出",
+                    "due_date": "2026-12-22",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan_sh3 = sync_planner.compute_sync_plan(collected_sh3, existing_sh3, SAMPLE_CONFIG)
+        assign_sh3 = [a for a in plan_sh3["actions"] if ":assignment:" in a["sync_id"] and a["action"] != "delete"]
+        self.assertEqual(len(assign_sh3), 2)
+        self.assertFalse(any(a["action"] == "delete" and a.get("event_id") == "gcal-bio-hash" for a in plan_sh3["actions"]))
+
+        # S-H4: assignment-overdue with different due_suffix must NOT fuzzy-match or cross-delete
+        existing_sh4 = [
+            {
+                "id": "gcal-ov-old",
+                "summary": "[遅れ][ロイロ課題] 数学I: ワーク提出（2026-12-10締切）",
+                "start": {"date": "2026-12-20"},
+                "end": {"date": "2026-12-21"},
+                "colorId": "11",
+                "description": "x\n\n[school-sync-id: loilo:assignment-overdue:a1b2c3d4e5f6]\n[school-sync-hash: 111111111111]",
+            },
+        ]
+        collected_sh4 = {
+            "collected_at": "2026-12-20T07:00:00+09:00",
+            "run_date": "2026-12-20",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo_submission",
+                    "external_id": "sub-new",
+                    "subject": "数学I",
+                    "title": "ワーク提出",
+                    "due_date": "2026-12-15",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        plan_sh4 = sync_planner.compute_sync_plan(collected_sh4, existing_sh4, SAMPLE_CONFIG)
+        ov_acts = [a for a in plan_sh4["actions"] if ":assignment-overdue:" in a["sync_id"]]
+        self.assertEqual([(a["action"], a["sync_id"]) for a in ov_acts], [("create", "loilo:assignment-overdue:sub-new")])
+        self.assertFalse(any(a["action"] == "delete" and a.get("event_id") == "gcal-ov-old" for a in plan_sh4["actions"]))
+
+        # S-M5: Notice moved earlier so new notice_date < today; existing notice AFTER new deadline moves to today
+        existing_sm5 = [
+            {
+                "id": "gcal-main-9",
+                "summary": "[ロイロ課題] 英語: レポート",
+                "start": {"date": "2026-12-28"},
+                "end": {"date": "2026-12-29"},
+                "colorId": "6",
+                "description": "x\n\n[school-sync-id: loilo:assignment:sub-9]\n[school-sync-hash: 111111111111]",
+            },
+            {
+                "id": "gcal-notice-9",
+                "summary": "[告知・3日前][ロイロ課題] 英語: レポート（2026-12-28締切）",
+                "start": {"date": "2026-12-25"},
+                "end": {"date": "2026-12-26"},
+                "colorId": "6",
+                "description": "x\n\n[school-sync-id: loilo:assignment-notice:sub-9]\n[school-sync-hash: 222222222222]",
+            },
+        ]
+        collected_sm5 = {
+            "collected_at": "2026-12-20T07:00:00+09:00",
+            "run_date": "2026-12-20",
+            "sources": {"classi": {"status": "ok"}, "loilo": {"status": "ok"}},
+            "assignments": [
+                {
+                    "source": "loilo_submission",
+                    "external_id": "sub-9",
+                    "subject": "英語",
+                    "title": "レポート",
+                    "due_date": "2026-12-22",
+                    "submitted": False,
+                },
+            ],
+            "events": [],
+            "notices": [],
+        }
+        desired_sm5 = sync_planner.build_desired_events(
+            collected_sm5, SAMPLE_CONFIG, existing_map=sync_planner._index_existing_events(existing_sm5)
+        )
+        notice_sm5 = next(d for d in desired_sm5 if d["kind"] == "assignment-notice")
+        self.assertEqual(notice_sm5["start"], "2026-12-20")
+        self.assertEqual(notice_sm5["end"], "2026-12-21")
+
 
 if __name__ == "__main__":
     unittest.main()

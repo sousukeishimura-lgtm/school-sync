@@ -30,6 +30,7 @@ LOG_DIR="$BASE_DIR/logs"
 DATA_DIR="$BASE_DIR/data"
 LATEST_LOG="$LOG_DIR/latest.log"
 LAST_3LINES_FILE="$DATA_DIR/last_3lines.txt"
+STAGE2_STATUS_FILE="$DATA_DIR/last_stage2_status.txt"
 LOCK_DIR="/tmp/school_sync_$(id -u).lock"
 CURRENT_STAGE="init"
 
@@ -96,18 +97,47 @@ on_exit() {
     rm -rf "$LOCK_DIR" 2>/dev/null || true
   fi
   chmod 600 "$LATEST_LOG" 2>/dev/null || true
+  local stage2_summary=""
+  local stage2_ai_failed="0"
+  if [ -f "$STAGE2_STATUS_FILE" ]; then
+    chmod 600 "$STAGE2_STATUS_FILE" 2>/dev/null || true
+    local _st_sub="" _st_sync="" _st_ai="" _st_reason="" _st_agy="" _k="" _v=""
+    while IFS='=' read -r _k _v; do
+      case "$_k" in
+        substage) _st_sub="$_v" ;;
+        sync_ok) _st_sync="$_v" ;;
+        ai_failed) _st_ai="$_v" ;;
+        ai_failed_reason) _st_reason="$_v" ;;
+        agy_rc) _st_agy="$_v" ;;
+      esac
+    done < "$STAGE2_STATUS_FILE"
+    stage2_ai_failed="${_st_ai:-0}"
+    if [ -n "$_st_sub" ] || [ -n "$_st_sync" ]; then
+      stage2_summary=" substage=${_st_sub:-unknown} sync_ok=${_st_sync:-0}"
+      if [ "$stage2_ai_failed" = "1" ] && [ -n "$_st_reason" ] && [ "$_st_reason" != "none" ]; then
+        stage2_summary="${stage2_summary} ai_reason=${_st_reason}"
+      fi
+      if [ -n "$_st_agy" ]; then
+        stage2_summary="${stage2_summary} agy_rc=${_st_agy}"
+      fi
+    fi
+  fi
   if [ "$rc" -ne 0 ]; then
     cp "$LATEST_LOG" "$LOG_DIR/error_$(date '+%Y%m%d_%H%M%S').log" 2>/dev/null || true
     chmod 600 "$LOG_DIR"/error_*.log 2>/dev/null || true
     rotate_error_logs
-    echo "ERROR: 実行失敗（自宅確認が必要 / stage=${CURRENT_STAGE} rc=${rc}）" >&3
+    echo "ERROR: 実行失敗（自宅確認が必要 / stage=${CURRENT_STAGE} rc=${rc}${stage2_summary}）" >&3
+  elif [ "$stage2_ai_failed" = "1" ]; then
+    cp "$LATEST_LOG" "$LOG_DIR/error_$(date '+%Y%m%d_%H%M%S').log" 2>/dev/null || true
+    chmod 600 "$LOG_DIR"/error_*.log 2>/dev/null || true
+    rotate_error_logs
   fi
 }
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
 cd "$BASE_DIR"
-rm -f "$LAST_3LINES_FILE"
+rm -f "$LAST_3LINES_FILE" "$STAGE2_STATUS_FILE"
 
 FORCE_RUN=0
 if [ "${1:-}" = "--force" ]; then
@@ -163,10 +193,10 @@ fi
 # 第2段: 3状態判定・前処理・単一ターンAI・カレンダー同期（認証検査・3行生成は内部で完結）
 CURRENT_STAGE="stage2"
 if [ "${#TIMEOUT_CMD[@]}" -gt 0 ]; then
-  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" LAST_3LINES_FILE="$LAST_3LINES_FILE" \
+  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" LAST_3LINES_FILE="$LAST_3LINES_FILE" STAGE2_STATUS_FILE="$STAGE2_STATUS_FILE" \
     "${TIMEOUT_CMD[@]}" bash scripts/run_stage2_optimized.sh 3>&-
 else
-  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" LAST_3LINES_FILE="$LAST_3LINES_FILE" \
+  REPO_DIR="$PWD" FORCE_SYNC="${FORCE_RUN:-0}" PYTHON_BIN="$PYTHON_BIN" LAST_3LINES_FILE="$LAST_3LINES_FILE" STAGE2_STATUS_FILE="$STAGE2_STATUS_FILE" \
     bash scripts/run_stage2_optimized.sh 3>&-
 fi
 

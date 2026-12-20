@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const {
+  URLS,
   SELECTORS,
   cleanClassiText,
   extractLoiLoMainArea,
@@ -56,6 +57,7 @@ const {
   shouldIgnoreHttpsErrors,
   startLocalProxyRelay,
   computeContentHash,
+  fetchClassi,
   fetchLoilo,
 } = require('../fetch_school.js');
 
@@ -1659,4 +1661,250 @@ test('detectLoiLoBoxSubmitted handles normalized name containment, 3-line lookah
     }),
     true
   );
+});
+
+test('audit F-H1: URLS.CLASSI_SECTIONS orders platform.classi.jp before sub-services and fetchClassi degrades on sub-service auth redirect', async () => {
+  const keys = URLS.CLASSI_SECTIONS.map(([k]) => k);
+  const idxTraining = keys.indexOf('training');
+  const idxMokuroku = keys.indexOf('mokuroku');
+  assert.ok(idxTraining > keys.indexOf('calendar_todo'));
+  assert.ok(idxTraining > keys.indexOf('message'));
+  assert.ok(idxMokuroku > keys.indexOf('calendar_todo'));
+
+  const origSections = URLS.CLASSI_SECTIONS.slice();
+  URLS.CLASSI_SECTIONS.splice(
+    0,
+    URLS.CLASSI_SECTIONS.length,
+    ['notification', 'https://platform.classi.jp/notification', 0, 3500],
+    ['training', 'https://training.classi.jp/student/', 0, 2000],
+    ['calendar_todo', 'https://platform.classi.jp/calendar/#/todo', 0, 2000]
+  );
+
+  try {
+    let curUrl = 'https://platform.classi.jp/';
+    const makeFakePage = (urlMap) => ({
+      async goto(url) {
+        curUrl = urlMap[url] || url;
+      },
+      async waitForLoadState() {},
+      url() {
+        return curUrl;
+      },
+      async title() {
+        return 'Classi';
+      },
+      async evaluate(fn, arg) {
+        const src = String(fn);
+        if (src.includes('hasCaptcha')) {
+          return { url: curUrl, title: 'Classi', inputs: [], hasCaptcha: false, has2fa: false };
+        }
+        if (arg && arg.moreText) {
+          return { url: curUrl, groups: [], text: 'グループ連絡本文' };
+        }
+        return { url: curUrl, text: `本文:${curUrl}` };
+      },
+    });
+
+    // Sub-service (training) redirects to id.classi.jp -> recorded as section error, crawl continues
+    const page1 = makeFakePage({
+      'https://training.classi.jp/student/': 'https://id.classi.jp/login',
+    });
+    const res1 = await fetchClassi(page1, { classiId: 'u', classiPass: 'p' }, false);
+    assert.equal(res1.status, 'ok');
+    assert.equal(res1.logged_in, true);
+    assert.match(res1.sections.training.error || '', /Sub-service auth redirect/);
+    assert.ok(res1.sections.notification && res1.sections.notification.text);
+    assert.ok(res1.sections.calendar_todo && res1.sections.calendar_todo.text);
+    assert.ok(res1.sections.group2_feed && res1.sections.group2_feed.text);
+
+    // Platform section redirects to external host -> immediate auth_required
+    const page2 = makeFakePage({
+      'https://platform.classi.jp/notification': 'https://sso.external.example/login',
+    });
+    const res2 = await fetchClassi(page2, { classiId: 'u', classiPass: 'p' }, false);
+    assert.equal(res2.status, 'auth_required');
+    assert.equal(res2.logged_in, false);
+  } finally {
+    URLS.CLASSI_SECTIONS.splice(0, URLS.CLASSI_SECTIONS.length, ...origSections);
+  }
+});
+
+test('audit F-H2: fetchLoilo handles mid-crawl session expiry, zero visited courses, and per-course exceptions safely', async () => {
+  const prevOcr = process.env.LOILO_OCR_ENABLED;
+  process.env.LOILO_OCR_ENABLED = 'false';
+  try {
+    // 1. Mid-crawl redirect to /login -> auth_required without saving storageState after crawl
+    let storageCalls1 = 0;
+    let evalCount1 = 0;
+    let curUrl1 = 'https://loilonote.app/_/';
+    const page1 = {
+      on() {},
+      off() {},
+      async goto() {},
+      async waitForLoadState() {},
+      url() { return curUrl1; },
+      async title() { return 'LoiLo'; },
+      async evaluate() {
+        evalCount1 += 1;
+        if (evalCount1 === 1) {
+          return { url: curUrl1, title: 'LoiLo', inputs: [], hasCaptcha: false, has2fa: false };
+        }
+        if (evalCount1 === 2) {
+          return { studentName: 'テスト生徒', items: [{ index: 0, name: '数学', badge: '' }] };
+        }
+        curUrl1 = 'https://loilonote.app/login';
+        return { missing: true };
+      },
+    };
+    const ctx1 = { async storageState() { storageCalls1 += 1; throw new Error('mock'); } };
+    const res1 = await fetchLoilo(page1, ctx1, {}, { smokeOnly: false });
+    assert.equal(res1.status, 'auth_required');
+    assert.equal(res1.logged_in, false);
+    assert.equal(storageCalls1, 1); // only initial loginLoiloIfNeeded check, not post-crawl
+
+    // 2. All courses missing while still on app URL -> status: error (not ok) and no post-crawl save
+    let storageCalls2 = 0;
+    let evalCount2 = 0;
+    const page2 = {
+      on() {},
+      off() {},
+      async goto() {},
+      async waitForLoadState() {},
+      url() { return 'https://loilonote.app/_/'; },
+      async title() { return 'LoiLo'; },
+      async evaluate() {
+        evalCount2 += 1;
+        if (evalCount2 === 1) {
+          return { url: 'https://loilonote.app/_/', title: 'LoiLo', inputs: [], hasCaptcha: false, has2fa: false };
+        }
+        if (evalCount2 === 2) {
+          return { studentName: 'テスト生徒', items: [{ index: 0, name: '数学', badge: '' }] };
+        }
+        return { missing: true };
+      },
+    };
+    const ctx2 = { async storageState() { storageCalls2 += 1; throw new Error('mock'); } };
+    const res2 = await fetchLoilo(page2, ctx2, {}, { smokeOnly: false });
+    assert.equal(res2.status, 'error');
+    assert.equal(res2.visited_courses.length, 0);
+    assert.equal(storageCalls2, 1);
+
+    // 3. Single course throws exception -> other course is still preserved
+    let evalCount3 = 0;
+    const page3 = {
+      on() {},
+      off() {},
+      async goto() {},
+      async waitForLoadState() {},
+      url() { return 'https://loilonote.app/_/'; },
+      async title() { return 'LoiLo'; },
+      async evaluate() {
+        evalCount3 += 1;
+        if (evalCount3 === 1) {
+          return { url: 'https://loilonote.app/_/', title: 'LoiLo', inputs: [], hasCaptcha: false, has2fa: false };
+        }
+        if (evalCount3 === 2) {
+          return {
+            studentName: 'テスト生徒',
+            items: [
+              { index: 0, name: '数学', badge: '' },
+              { index: 1, name: '英語', badge: '' },
+            ],
+          };
+        }
+        if (evalCount3 === 3) {
+          return { courseId: '101', subRaw: '提出箱\n募集中\n募集中の提出箱はありません', tlRaw: '', tlCards: [] };
+        }
+        throw new Error('transient detached frame');
+      },
+    };
+    const ctx3 = { async storageState() { throw new Error('mock'); } };
+    const res3 = await fetchLoilo(page3, ctx3, {}, { smokeOnly: false });
+    assert.equal(res3.status, 'ok');
+    assert.deepEqual(res3.visited_courses, ['数学']);
+  } finally {
+    if (prevOcr === undefined) delete process.env.LOILO_OCR_ENABLED;
+    else process.env.LOILO_OCR_ENABLED = prevOcr;
+  }
+});
+
+test('audit F-H3 & F-M7: parseLoiLoActiveBoxes keeps year-crossing deadlines and parseLoiLoRecentSubmissionBoxes keeps closed year+time deadlines', () => {
+  const subYearCross = [
+    '募集中',
+    '冬休み数学レポート',
+    '2027年1月10日 23:59',
+    '英語エッセイ',
+    '12月24日 17:00',
+    '2026年12月15日(火) 締切',
+    '過去課題A',
+    '12月15日 17:00',
+  ].join('\n');
+
+  assert.deepEqual(parseLoiLoActiveBoxes(subYearCross), [
+    { title: '冬休み数学レポート', deadline_text: '2027年1月10日 23:59' },
+    { title: '英語エッセイ', deadline_text: '12月24日 17:00' },
+  ]);
+
+  const now = new Date('2026-12-20T09:00:00+09:00');
+  assert.deepEqual(parseLoiLoRecentSubmissionBoxes(subYearCross, { nowDate: now, pastDays: 14 }), [
+    { title: '冬休み数学レポート', deadline_text: '2027年1月10日 23:59', is_closed: false },
+    { title: '英語エッセイ', deadline_text: '12月24日 17:00', is_closed: false },
+    { title: '過去課題A', deadline_text: '2026年12月15日 17:00', is_closed: true },
+  ]);
+
+  const subClosedWithYearTime = [
+    '募集中',
+    '募集中の提出箱はありません',
+    '2026年12月18日',
+    '化学プリント',
+    '2026年12月18日 17:00',
+    '物理プリント',
+  ].join('\n');
+  assert.deepEqual(parseLoiLoRecentSubmissionBoxes(subClosedWithYearTime, { nowDate: now, pastDays: 14 }), [
+    { title: '化学プリント', deadline_text: '2026年12月18日 17:00', is_closed: true },
+    { title: '物理プリント', deadline_text: '2026年12月18日', is_closed: true },
+  ]);
+});
+
+test('audit F-H4: detectLoiLoBoxSubmitted does not falsely mark unsubmitted boxes due to badge, deadline lines, or decorated 未提出', () => {
+  // Loaded detail with 未提出 must NOT be overridden by course badge
+  assert.equal(
+    detectLoiLoBoxSubmitted('課題A\n山田太郎\n未提出', '山田太郎', {
+      isClosed: false,
+      badge: '数学I 提出済',
+      detailLoaded: true,
+    }),
+    false
+  );
+  // Deadline date/time line within 3 lines of student name must NOT count as submission timestamp
+  assert.equal(
+    detectLoiLoBoxSubmitted('山田太郎\n提出箱\n2026年12月20日 23:59 締切\n未提出', '山田太郎', {
+      isClosed: false,
+      detailLoaded: true,
+    }),
+    false
+  );
+  // Decorated 未提出 line (e.g. 未提出 (0件)) stops lookahead
+  assert.equal(
+    detectLoiLoBoxSubmitted('山田太郎\n未提出 (0件)\n12/25 提出予定', '山田太郎', {
+      isClosed: false,
+      detailLoaded: true,
+    }),
+    false
+  );
+});
+
+test('audit F-H5: cleanClassiText uses lastIndexOf so body mentions of ヘルプページ do not truncate subsequent notices', () => {
+  const raw =
+    'お知らせ1: 操作方法はヘルプページを参照してください。\n\nお知らせ2: 明日テストがあります。\n\nヘルプページ\n© Benesse Corporation';
+  assert.equal(
+    cleanClassiText(raw),
+    'お知らせ1: 操作方法はヘルプページを参照してください。\n\nお知らせ2: 明日テストがあります。'
+  );
+});
+
+test('audit F-M10: computeContentHash ignores relative time strings (秒前/分前/時間前)', () => {
+  const c1 = { status: 'ok', sections: { notification: { text: '3分前\nテストのお知らせ\n12秒前' } } };
+  const c2 = { status: 'ok', sections: { notification: { text: '2時間前\nテストのお知らせ\n45分前' } } };
+  assert.equal(computeContentHash(c1, { status: 'ok' }), computeContentHash(c2, { status: 'ok' }));
 });
