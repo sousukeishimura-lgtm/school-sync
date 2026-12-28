@@ -7,6 +7,7 @@ import base64
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VM_OPS_DIR = REPO_ROOT / "vm-ops"
@@ -423,15 +425,16 @@ class TestVmOps(unittest.TestCase):
             try:
                 os.environ["HOME"] = str(td_path)
                 os.environ["PATH"] = f"{fake_bin}:{orig_path}"
-                res = agy_bridge.run_agy(
-                    str(fake_agy),
-                    "hello",
-                    td_path,
-                    "plan",
-                    None,
-                    "conv-err",
-                    10,
-                )
+                with mock.patch.object(agy_bridge, "ensure_keyring_env", return_value=(True, None)):
+                    res = agy_bridge.run_agy(
+                        str(fake_agy),
+                        "hello",
+                        td_path,
+                        "plan",
+                        None,
+                        "conv-err",
+                        10,
+                    )
                 self.assertFalse(res.get("ok"), msg=res)
                 self.assertEqual(res.get("exit_code"), 1)
                 self.assertEqual(res.get("source"), "none")
@@ -547,13 +550,14 @@ class TestVmOps(unittest.TestCase):
                         "part1\npart2",
                     ),
                 ]
-                for name, body, expected in cases:
-                    fake = td_path / f"agy_{name}"
-                    fake.write_text(body, encoding="utf-8")
-                    fake.chmod(0o755)
-                    res = agy_bridge.run_agy(str(fake), "hello", td_path, "plan", None, None, 10)
-                    self.assertTrue(res["ok"], msg=(name, res))
-                    self.assertEqual(res["response"], expected, msg=(name, res))
+                with mock.patch.object(agy_bridge, "ensure_keyring_env", return_value=(True, None)):
+                    for name, body, expected in cases:
+                        fake = td_path / f"agy_{name}"
+                        fake.write_text(body, encoding="utf-8")
+                        fake.chmod(0o755)
+                        res = agy_bridge.run_agy(str(fake), "hello", td_path, "plan", None, None, 10)
+                        self.assertTrue(res["ok"], msg=(name, res))
+                        self.assertEqual(res["response"], expected, msg=(name, res))
             finally:
                 if orig_home is None:
                     os.environ.pop("HOME", None)
@@ -656,17 +660,15 @@ class TestVmOps(unittest.TestCase):
             old_argv = sys.argv
             old_stdin = sys.stdin
             old_stdout = sys.stdout
-            old_create_conn = socket.create_connection
             old_env = dict(os.environ)
             try:
                 sys.argv = ["proxy-connect.py", "github.com", "22"]
                 os.environ["HTTPS_PROXY"] = "https://user%40a:p%40ss@127.0.0.1:8443"
                 os.environ.pop("https_proxy", None)
                 os.environ["NODE_EXTRA_CA_CERTS"] = str(cert_path)
-                socket.create_connection = lambda addr, timeout=None: s_cli_raw
                 sys.stdin = os.fdopen(in_r, "r", buffering=1)
                 sys.stdout = os.fdopen(out_w, "w", buffering=1)
-                proxy_mod.main()
+                proxy_mod.main(connect_fn=lambda addr, timeout=None: s_cli_raw)
             finally:
                 try:
                     sys.stdout.close()
@@ -679,7 +681,6 @@ class TestVmOps(unittest.TestCase):
                 sys.argv = old_argv
                 sys.stdin = old_stdin
                 sys.stdout = old_stdout
-                socket.create_connection = old_create_conn
                 os.environ.clear()
                 os.environ.update(old_env)
 
@@ -752,6 +753,7 @@ class TestVmOps(unittest.TestCase):
                     f"esac\n"
                     f"exit 0\n",
                 ),
+                ("pgrep", "#!/usr/bin/env bash\nexit 1\n"),
             ):
                 p = bin_dir / tool
                 p.write_text(body, encoding="utf-8")
@@ -794,6 +796,7 @@ class TestVmOps(unittest.TestCase):
                     "exit 0\n",
                 ),
                 ("sleep", "#!/usr/bin/env bash\nexit 0\n"),
+                ("pgrep", "#!/usr/bin/env bash\nexit 1\n"),
             ):
                 p = bin_dir / tool
                 p.write_text(body, encoding="utf-8")
@@ -859,6 +862,8 @@ class TestVmOps(unittest.TestCase):
             (fake_repo / "prompt.md").write_text("dummy prompt\n", encoding="utf-8")
             (fake_repo / "config.json").write_text("{}\n", encoding="utf-8")
             (data_dir / "raw_scrape.json").write_text("{}\n", encoding="utf-8")
+            shutil.copy2(REPO_ROOT / "stage2_runner.py", fake_repo / "stage2_runner.py")
+            shutil.copy2(REPO_ROOT / "sync_common.py", fake_repo / "sync_common.py")
 
             fail_kr = fake_repo / "fail_keyring.sh"
             fail_kr.write_text(
@@ -869,47 +874,44 @@ class TestVmOps(unittest.TestCase):
             hang_kr.write_text("sleep 30\n", encoding="utf-8")
 
             (fake_repo / "pre_processor.py").write_text(
-                "import json, sys, pathlib\n"
-                "cmd = sys.argv[1]\n"
-                "if cmd == 'check-state':\n"
-                "    print(json.dumps({'state': 'needs_prepare'}))\n"
-                "elif cmd == 'prepare':\n"
-                "    out_in = sys.argv[sys.argv.index('--out-input') + 1]\n"
-                "    out_meta = sys.argv[sys.argv.index('--out-meta') + 1]\n"
-                "    out_col = sys.argv[sys.argv.index('--out-collected') + 1]\n"
-                "    pathlib.Path(out_in).write_text('{\"items\":[1]}')\n"
-                "    pathlib.Path(out_meta).write_text('{}')\n"
-                "    pathlib.Path(out_col).write_text('{}')\n"
-                "    print(json.dumps({'needs_ai': True, 'ai_input_chars': 12, 'batch_truncated': False}))\n"
-                "elif cmd == 'merge':\n"
-                "    print(json.dumps({'ai_partial_failure': False}))\n",
+                "import pathlib\n"
+                "def evaluate_state(raw_path, last_state_path, config, force=False, now_str=''):\n"
+                "    return {'state': 'needs_prepare'}\n"
+                "def run_prepare(raw_path, cache_path, config, timetable_path=None, prompt_path=None,\n"
+                "                out_input=None, out_meta=None, out_collected=None, now_str=''):\n"
+                "    pathlib.Path(out_input).write_text('{\"items\":[1]}', encoding='utf-8')\n"
+                "    pathlib.Path(out_meta).write_text('{}', encoding='utf-8')\n"
+                "    pathlib.Path(out_collected).write_text('{}', encoding='utf-8')\n"
+                "    return {'needs_ai': True, 'ai_input_chars': 12, 'batch_truncated': False}\n"
+                "def run_merge(meta_path, ai_output_path, ai_failed, cache_path, config,\n"
+                "              out_collected, ai_input_chars=0, now_str=''):\n"
+                "    return {'ai_partial_failure': False}\n",
                 encoding="utf-8",
             )
             (fake_repo / "sync_planner.py").write_text(
-                "import json, sys, pathlib\n"
-                "if '--help' in sys.argv:\n"
-                "    print('usage: --execute-plan --print-window --record-synced --print-3lines')\n"
-                "elif '--print-window' in sys.argv:\n"
-                "    print(json.dumps({'existing_events_cmd': 'printf \"[]\" > data/existing_events.json'}))\n"
-                "elif '--execute-plan' in sys.argv:\n"
-                "    mode = pathlib.Path('data/sync_plan.json').read_text()\n"
+                "import sys, pathlib\n"
+                "def compute_sync_window(config, now_jst=None):\n"
+                "    return {'existing_events_argv': [sys.executable, '-c', 'print(\"[]\")']}\n"
+                "def _extract_existing_events(raw):\n"
+                "    return raw if isinstance(raw, list) else []\n"
+                "def compute_sync_plan(collected, existing_events, config):\n"
+                "    mode_f = pathlib.Path('data/test_mode.txt')\n"
+                "    mode = mode_f.read_text(encoding='utf-8').strip() if mode_f.exists() else 'ok'\n"
+                "    return {'mode': mode, 'actions': [], 'counts': {'create': 0, 'update': 0, 'replace': 0, 'skip': 0}}\n"
+                "def execute_sync_plan(plan):\n"
+                "    mode = plan.get('mode', 'ok')\n"
                 "    if 'transient_ok' in mode:\n"
                 "        print('gcalendar update failed (attempt 1, retrying...)', file=sys.stderr)\n"
-                "        sys.exit(0)\n"
+                "        return {'ok': True, 'failed_actions': 0, 'aborted_auth': False}\n"
                 "    if 'exec_fail' in mode:\n"
                 "        print('gcalendar create error', file=sys.stderr)\n"
-                "        sys.exit(1)\n"
-                "    sys.exit(0)\n"
-                "elif '--record-synced' in sys.argv:\n"
-                "    pathlib.Path('data/record_synced_called.txt').write_text('yes')\n"
-                "    print('ok')\n"
-                "elif '--print-3lines' in sys.argv:\n"
-                "    print('line1\\nline2\\nline3')\n"
-                "else:\n"
-                "    mode_f = pathlib.Path('data/test_mode.txt')\n"
-                "    mode = mode_f.read_text().strip() if mode_f.exists() else 'ok'\n"
-                "    pathlib.Path('data/sync_plan.json').write_text(mode)\n"
-                "    pathlib.Path('data/sync_commands.sh').write_text('#!/bin/sh\\nexit 0\\n')\n",
+                "        return {'ok': False, 'failed_actions': 1, 'aborted_auth': False}\n"
+                "    return {'ok': True, 'failed_actions': 0, 'aborted_auth': False}\n"
+                "def record_synced_state(data_dir, config, now_jst=None):\n"
+                "    (pathlib.Path(data_dir) / 'record_synced_called.txt').write_text('yes', encoding='utf-8')\n"
+                "    return {}\n"
+                "def format_3lines_summary(data_dir, ai_failed_reason=''):\n"
+                "    return 'line1\\nline2\\nline3'\n",
                 encoding="utf-8",
             )
 

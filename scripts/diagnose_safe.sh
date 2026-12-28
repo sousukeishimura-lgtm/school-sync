@@ -5,6 +5,16 @@ REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DATA_DIR="$REPO_DIR/data"
 LOG_DIR="$REPO_DIR/logs"
 
+if [ -z "${PYTHON_BIN:-}" ]; then
+  if [ -x /opt/homebrew/bin/python3 ]; then
+    PYTHON_BIN="/opt/homebrew/bin/python3"
+  elif [ -x /usr/local/bin/python3 ]; then
+    PYTHON_BIN="/usr/local/bin/python3"
+  else
+    PYTHON_BIN="$(command -v python3 || true)"
+  fi
+fi
+
 echo "=== school-sync safe diagnostics (no PII / no secrets) ==="
 echo "commit: $(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 echo "perms:"
@@ -23,11 +33,18 @@ for cmd in node python3 agy gcalendar dbus-send gnome-keyring-daemon; do
 done
 echo "  hatch_gws_cli: $([ -x /opt/hatch/bin/hatch_gws_cli ] && echo yes || echo no)"
 
-python3 - "$DATA_DIR" <<'PY'
+"$PYTHON_BIN" - "$DATA_DIR" <<'PY'
 import json, sys
 from pathlib import Path
 
 d = Path(sys.argv[1])
+OCR_ALLOWED_KEYS = {
+    "enabled", "candidates", "direct_text", "direct_pdf", "direct_cache_hits",
+    "ocr_fallback", "processed", "cache_hits", "empty_results", "extracted",
+    "avg_confidence", "failed", "warnings", "epipe_warnings",
+    "skipped_limit", "skipped_size", "skipped_memory_limit",
+}
+
 def load(name):
     p = d / name
     if not p.exists():
@@ -46,7 +63,11 @@ if isinstance(raw, dict):
     print(f"raw_scrape: run_date={raw.get('run_date')} classi={c.get('status')} sec_total={len(secs)} sec_err={sec_err} loilo={l.get('status')} courses={len(l.get('visited_courses') or [])} subs={len(l.get('active_submissions') or [])}")
     ocr = l.get("ocr_stats")
     if isinstance(ocr, dict):
-        print("ocr_stats:", json.dumps(ocr, ensure_ascii=False, sort_keys=True))
+        safe_ocr = {
+            k: v for k, v in ocr.items()
+            if k in OCR_ALLOWED_KEYS and (v is None or isinstance(v, (bool, int, float)))
+        }
+        print("ocr_stats:", json.dumps(safe_ocr, ensure_ascii=False, sort_keys=True))
 else:
     print("raw_scrape: none")
 

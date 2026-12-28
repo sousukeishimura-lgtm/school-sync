@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Unit tests for pre_processor.py using synthetic fixture data only."""
 
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import stat
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRIPT = Path(__file__).resolve().parent.parent / "pre_processor.py"
 if str(SCRIPT.parent) not in sys.path:
@@ -17,13 +20,18 @@ if str(SCRIPT.parent) not in sys.path:
 import pre_processor
 
 
-def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(SCRIPT), *cli_args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+def run_cli(*cli_args: str):
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    orig_argv = sys.argv
+    sys.argv = ["pre_processor.py", *cli_args]
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = pre_processor.main()
+    finally:
+        sys.argv = orig_argv
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, ["pre_processor.py", *cli_args], out_buf.getvalue(), err_buf.getvalue())
+    return SimpleNamespace(returncode=rc, stdout=out_buf.getvalue(), stderr=err_buf.getvalue())
 
 
 class TestPreProcessor(unittest.TestCase):
@@ -414,7 +422,7 @@ class TestPreProcessor(unittest.TestCase):
                         "status": "ok",
                         "active_submissions": [],
                         "recent_timeline": [
-                            {"course": "数学I", "entries": ["12月14日(月) 09:00 [画像OCR (conf:55): テスト範囲 P10]"]}
+                            {"course": "数学I", "entries": ["12月14日(月) 09:00 [画像OCR (conf:55): <ocr_text>テスト範囲 P10</ocr_text>]"]}
                         ],
                     },
                 }
@@ -434,6 +442,9 @@ class TestPreProcessor(unittest.TestCase):
             ).stdout
         )
         self.assertTrue(r1["needs_ai"])
+        in_data = json.loads(ai_in.read_text(encoding="utf-8"))
+        self.assertTrue(in_data["items"][0]["is_ocr_only"])
+        self.assertEqual(in_data["items"][0]["ocr_conf"], 55)
 
         ai_out.write_text(
             json.dumps(
@@ -472,6 +483,7 @@ class TestPreProcessor(unittest.TestCase):
         self.assertEqual(len(col["events"]), 0)
         self.assertEqual(len(col["notices"]), 1)
         self.assertIn("数学小テスト", col["notices"][0]["title"])
+        self.assertIn("[OCR要確認]", col["notices"][0]["title"])
         self.assertIn("日付未確定", col["notices"][0]["summary"])
 
         # Cached cleanly: second prepare does not re-send to AI.
@@ -674,27 +686,28 @@ class TestPreProcessor(unittest.TestCase):
         (work_repo / "scripts").mkdir(parents=True)
         (work_repo / "data").mkdir(parents=True)
         shutil.copy2(SCRIPT, work_repo / "pre_processor.py")
+        shutil.copy2(SCRIPT.parent / "stage2_runner.py", work_repo / "stage2_runner.py")
+        shutil.copy2(SCRIPT.parent / "sync_common.py", work_repo / "sync_common.py")
         shutil.copy2(stage2_src, work_repo / "scripts" / "run_stage2_optimized.sh")
 
         record_marker = work_repo / "data" / "record_synced_called.txt"
         stub_planner = work_repo / "sync_planner.py"
         stub_planner.write_text(
-            "import json, sys\n"
+            "import sys\n"
             "from pathlib import Path\n"
-            "args = sys.argv[1:]\n"
-            "d = Path('data')\n"
-            "if '--help' in args:\n"
-            "    print('stub planner')\n"
-            "elif '--print-window' in args:\n"
-            "    print(json.dumps({'existing_events_cmd': 'printf \"[]\" > data/existing_events.json'}))\n"
-            "elif '--record-synced' in args:\n"
-            "    (d / 'record_synced_called.txt').write_text('yes', encoding='utf-8')\n"
-            "    print('ok')\n"
-            "elif '--print-3lines' in args:\n"
-            "    print('取得: テスト / 新規登録: 0件 / 重複スキップ: 0件\\n主な内容: テスト\\n要確認: なし')\n"
-            "else:\n"
-            "    (d / 'sync_plan.json').write_text('{}', encoding='utf-8')\n"
-            "    (d / 'sync_commands.sh').write_text('#!/usr/bin/env bash\\nexit 0\\n', encoding='utf-8')\n",
+            "def compute_sync_window(config, now_jst=None):\n"
+            "    return {'existing_events_argv': [sys.executable, '-c', 'print(\"[]\")']}\n"
+            "def _extract_existing_events(raw):\n"
+            "    return raw if isinstance(raw, list) else []\n"
+            "def compute_sync_plan(collected, existing_events, config):\n"
+            "    return {'actions': [], 'counts': {'create': 0, 'update': 0, 'replace': 0, 'skip': 0}}\n"
+            "def execute_sync_plan(plan):\n"
+            "    return {'ok': True, 'failed_actions': 0, 'aborted_auth': False}\n"
+            "def record_synced_state(data_dir, config, now_jst=None):\n"
+            "    (Path(data_dir) / 'record_synced_called.txt').write_text('yes', encoding='utf-8')\n"
+            "    return {}\n"
+            "def format_3lines_summary(data_dir, ai_failed_reason=''):\n"
+            "    return '取得: テスト / 新規登録: 0件 / 重複スキップ: 0件\\n主な内容: テスト\\n要確認: なし'\n",
             encoding="utf-8",
         )
 
@@ -1279,6 +1292,8 @@ class TestPreProcessor(unittest.TestCase):
         (work_repo / "scripts").mkdir(parents=True)
         (work_repo / "data").mkdir(parents=True)
         shutil.copy2(SCRIPT, work_repo / "pre_processor.py")
+        shutil.copy2(SCRIPT.parent / "stage2_runner.py", work_repo / "stage2_runner.py")
+        shutil.copy2(SCRIPT.parent / "sync_common.py", work_repo / "sync_common.py")
         shutil.copy2(stage2_src, work_repo / "scripts" / "run_stage2_optimized.sh")
         (work_repo / "config.json").write_text(
             json.dumps({"morning_summary": {"evening_rollover_hour": 18}}), encoding="utf-8"
@@ -1300,21 +1315,19 @@ class TestPreProcessor(unittest.TestCase):
         # Corrupt collected.json must NOT crash stage2; it should fall back to prepare & rebuild collected.json!
         (work_repo / "data" / "collected.json").write_text("{corrupt json", encoding="utf-8")
         (work_repo / "sync_planner.py").write_text(
-            "import json, sys\n"
-            "from pathlib import Path\n"
-            "args = sys.argv[1:]\n"
-            "d = Path('data')\n"
-            "if '--help' in args:\n"
-            "    print('stub')\n"
-            "elif '--print-window' in args:\n"
-            "    print(json.dumps({'existing_events_cmd': 'printf \"[]\" > data/existing_events.json'}))\n"
-            "elif '--record-synced' in args:\n"
-            "    print('ok')\n"
-            "elif '--print-3lines' in args:\n"
-            "    print('取得: 0件 / 新規登録: 0件 / 重複スキップ: 0件\\n主な内容: なし\\n要確認: なし')\n"
-            "else:\n"
-            "    (d / 'sync_plan.json').write_text('{}', encoding='utf-8')\n"
-            "    (d / 'sync_commands.sh').write_text('#!/usr/bin/env bash\\nexit 0\\n', encoding='utf-8')\n",
+            "import sys\n"
+            "def compute_sync_window(config, now_jst=None):\n"
+            "    return {'existing_events_argv': [sys.executable, '-c', 'print(\"[]\")']}\n"
+            "def _extract_existing_events(raw):\n"
+            "    return raw if isinstance(raw, list) else []\n"
+            "def compute_sync_plan(collected, existing_events, config):\n"
+            "    return {'actions': [], 'counts': {'create': 0, 'update': 0, 'replace': 0, 'skip': 0}}\n"
+            "def execute_sync_plan(plan):\n"
+            "    return {'ok': True, 'failed_actions': 0, 'aborted_auth': False}\n"
+            "def record_synced_state(data_dir, config, now_jst=None):\n"
+            "    return {}\n"
+            "def format_3lines_summary(data_dir, ai_failed_reason=''):\n"
+            "    return '取得: 0件 / 新規登録: 0件 / 重複スキップ: 0件\\n主な内容: なし\\n要確認: なし'\n",
             encoding="utf-8",
         )
         env = dict(os.environ)
@@ -1415,6 +1428,8 @@ class TestPreProcessor(unittest.TestCase):
         (work_repo / "scripts").mkdir(parents=True)
         (work_repo / "data").mkdir(parents=True)
         shutil.copy2(SCRIPT, work_repo / "pre_processor.py")
+        shutil.copy2(SCRIPT.parent / "stage2_runner.py", work_repo / "stage2_runner.py")
+        shutil.copy2(SCRIPT.parent / "sync_common.py", work_repo / "sync_common.py")
         shutil.copy2(stage2_src, work_repo / "scripts" / "run_stage2_optimized.sh")
         (work_repo / "config.json").write_text(json.dumps({"morning_summary": {"evening_rollover_hour": 18}}), encoding="utf-8")
         (work_repo / "data" / "raw_scrape.json").write_text(
@@ -1427,24 +1442,22 @@ class TestPreProcessor(unittest.TestCase):
             encoding="utf-8",
         )
         (work_repo / "sync_planner.py").write_text(
-            "import json, os, sys\n"
+            "import os, sys\n"
             "from pathlib import Path\n"
-            "args = sys.argv[1:]\n"
-            "d = Path('data')\n"
-            "if '--help' in args:\n"
-            "    print('--execute-plan\\n' + ('x' * 200000))\n"
-            "elif '--print-window' in args:\n"
-            "    print(json.dumps({'existing_events_cmd': 'printf \"[]\" > data/existing_events.json'}))\n"
-            "elif '--execute-plan' in args:\n"
+            "def compute_sync_window(config, now_jst=None):\n"
+            "    return {'existing_events_argv': [sys.executable, '-c', 'print(\"[]\")']}\n"
+            "def _extract_existing_events(raw):\n"
+            "    return raw if isinstance(raw, list) else []\n"
+            "def compute_sync_plan(collected, existing_events, config):\n"
+            "    return {'actions': [], 'counts': {'create': 0, 'update': 0, 'replace': 0, 'skip': 0}}\n"
+            "def execute_sync_plan(plan):\n"
             "    leaked = [k for k in os.environ if k.startswith(('ANTIGRAVITY_', 'RPC_PROXY_'))]\n"
-            "    (d / 'exec_marker.txt').write_text('EXEC_PLAN:' + ','.join(leaked), encoding='utf-8')\n"
-            "elif '--record-synced' in args:\n"
-            "    print('ok')\n"
-            "elif '--print-3lines' in args:\n"
-            "    print('取得: 0件 / 新規登録: 0件 / 重複スキップ: 0件\\n主な内容: なし\\n要確認: なし')\n"
-            "else:\n"
-            "    (d / 'sync_plan.json').write_text('{}', encoding='utf-8')\n"
-            "    (d / 'sync_commands.sh').write_text('#!/usr/bin/env bash\\necho FALLBACK > data/exec_marker.txt\\n', encoding='utf-8')\n",
+            "    (Path('data') / 'exec_marker.txt').write_text('EXEC_PLAN:' + ','.join(leaked), encoding='utf-8')\n"
+            "    return {'ok': True, 'failed_actions': 0, 'aborted_auth': False}\n"
+            "def record_synced_state(data_dir, config, now_jst=None):\n"
+            "    return {}\n"
+            "def format_3lines_summary(data_dir, ai_failed_reason=''):\n"
+            "    return '取得: 0件 / 新規登録: 0件 / 重複スキップ: 0件\\n主な内容: なし\\n要確認: なし'\n",
             encoding="utf-8",
         )
         env = dict(os.environ)

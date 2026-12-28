@@ -14,17 +14,20 @@ Features:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import difflib
 import hashlib
 import json
 import os
+import random
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -46,10 +49,12 @@ OVERDUE_TAG_RE = re.compile(r"(?:\[遅れ(?:[・\-\s][^\]]+)?\]|【遅れ(?:[・
 DUE_SUFFIX_RE = re.compile(r"\s*[（(]\d{4}-\d{2}-\d{2}締切[）)]\s*$")
 FUZZY_NOISE_RE = re.compile(r"[\s\-_/・、。,.!！?？:：;；()（）「」『』【】\[\]の]+")
 HEX_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
+# 裸の \b401\b を廃止し、「401教室」等による誤認証中断を防止
 AUTH_ERROR_RE = re.compile(
     r"needs authentication|no credentials found|\"status\"\s*:\s*\"not_connected\"|"
     r"not_connected|insufficientPermissions|invalid_grant|unauthenticated|"
-    r"\b401\b|\b403\b.*(?:forbidden|permission|auth)",
+    r"(?:http\s+401|status(?:\s+code)?[:=\s]+401|\"code\"\s*:\s*401|\b401\s+unauthorized\b)|"
+    r"\b403\b.*(?:forbidden|permission|auth)",
     re.IGNORECASE,
 )
 RETRYABLE_ERROR_RE = re.compile(
@@ -119,17 +124,22 @@ def _hatch_gws_cli_bin() -> str:
     return HATCH_GWS_CLI if os.path.exists(HATCH_GWS_CLI) else (shutil.which("hatch_gws_cli") or HATCH_GWS_CLI)
 
 
-def _build_existing_events_cmd(cal_id: str, time_min: str, time_max: str, backend: str) -> str:
+def _build_existing_events_argv(
+    cal_id: str, time_min: str, time_max: str, backend: str, *, use_managed_filter: bool = False
+) -> List[str]:
     if backend == "hatch_gws_cli":
-        params = {
+        params: Dict[str, Any] = {
             "calendarId": cal_id,
             "timeMin": time_min,
             "timeMax": time_max,
             "singleEvents": True,
             "orderBy": "startTime",
             "maxResults": 2500,
+            "fields": "nextPageToken,items(id,summary,description,start,end,colorId,eventType,status)",
         }
-        argv = [
+        if use_managed_filter:
+            params["privateExtendedProperty"] = "schoolSyncManaged=1"
+        return [
             _hatch_gws_cli_bin(),
             "calendar",
             "events",
@@ -137,8 +147,7 @@ def _build_existing_events_cmd(cal_id: str, time_min: str, time_max: str, backen
             "--params",
             json.dumps(params, ensure_ascii=False, separators=(",", ":")),
         ]
-        return f"{shlex.join(argv)} > data/existing_events.json"
-    argv = [
+    return [
         "gcalendar",
         "readonly",
         "events",
@@ -152,6 +161,10 @@ def _build_existing_events_cmd(cal_id: str, time_min: str, time_max: str, backen
         "2500",
         "--json",
     ]
+
+
+def _build_existing_events_cmd(cal_id: str, time_min: str, time_max: str, backend: str) -> str:
+    argv = _build_existing_events_argv(cal_id, time_min, time_max, backend)
     return f"{shlex.join(argv)} > data/existing_events.json"
 
 
@@ -185,6 +198,13 @@ def _norm_text(value: Optional[str]) -> str:
         return ""
     nfkc = unicodedata.normalize("NFKC", str(value))
     return re.sub(r"\s+", " ", nfkc.strip())
+
+
+# 表示用は NFKC をかけず、比較・ハッシュ用のみ NFKC を使う
+def _norm_display(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    return re.sub(r"\s+", " ", str(value).strip())
 
 
 def _cfg_int(value: Any, default: int) -> int:
@@ -405,6 +425,7 @@ def compute_sync_window(config: Dict[str, Any], now_jst: Optional[dt.datetime] =
         "calendar_id": cal_id,
         "calendar_cli_backend": backend,
         "existing_events_cmd": _build_existing_events_cmd(cal_id, time_min, time_max, backend),
+        "existing_events_argv": _build_existing_events_argv(cal_id, time_min, time_max, backend),
         "now_jst": now.isoformat(),
         "run_date": today.isoformat(),
         "summary_date": summary_date.isoformat(),
@@ -1931,6 +1952,7 @@ def _build_create_argv(cal_id: str, ev: Dict[str, Any], backend: str = "gcalenda
             "start": {"date": ev["start"]} if ev["all_day"] else {"dateTime": ev["start"]},
             "end": {"date": ev["end"]} if ev["all_day"] else {"dateTime": ev["end"]},
         }
+        body["extendedProperties"] = {"private": {"schoolSyncManaged": "1"}}
         if ev.get("color_id"):
             body["colorId"] = str(ev["color_id"])
         params = {"calendarId": cal_id, "sendUpdates": "none"}
@@ -1980,6 +2002,7 @@ def _build_update_argv(
             "summary": ev["summary"],
             "description": ev["description"],
         }
+        body["extendedProperties"] = {"private": {"schoolSyncManaged": "1"}}
         if include_time:
             body["start"] = {"date": ev["start"]} if ev["all_day"] else {"dateTime": ev["start"]}
             body["end"] = {"date": ev["end"]} if ev["all_day"] else {"dateTime": ev["end"]}
@@ -2092,6 +2115,20 @@ def compute_sync_plan(
                         "summary": ev["summary"],
                         "commands": [
                             _build_update_argv(cal_id, cur["event_id"], ev, include_time=False, backend=cli_backend)
+                        ],
+                    }
+                )
+            elif cli_backend == "hatch_gws_cli":
+                # hatch_gws_cli は patch で終日 start.date / end.date を直接更新可能（1 API・eventId維持）
+                counts["update"] += 1
+                actions.append(
+                    {
+                        "action": "update",
+                        "sync_id": sid,
+                        "event_id": cur["event_id"],
+                        "summary": ev["summary"],
+                        "commands": [
+                            _build_update_argv(cal_id, cur["event_id"], ev, include_time=True, backend=cli_backend)
                         ],
                     }
                 )
@@ -2285,70 +2322,61 @@ def execute_sync_plan(
     runner: Optional[Callable[[List[str]], Any]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     max_retries: int = 2,
+    max_workers: int = 3,
 ) -> Dict[str, Any]:
-    """Execute sync_plan.json actions with per-action retry, 404 delete tolerance, and auth abort."""
     if runner is None:
         def _default_runner(argv: List[str]) -> Any:
-            return subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            return subprocess.run(argv, capture_output=True, text=True, timeout=30)
         runner = _default_runner
 
-    executed_actions = 0
-    succeeded_actions = 0
-    retries = 0
-    tolerated_404 = 0
-    aborted_auth = False
+    executable = [
+        item for item in plan.get("actions", [])
+        if isinstance(item, dict) and (item.get("commands") or [])
+    ]
+    abort_event = threading.Event()
+    lock = threading.Lock()
+    stats = {"executed": 0, "succeeded": 0, "retries": 0, "tolerated_404": 0}
     failures: List[Dict[str, Any]] = []
 
-    for item in plan.get("actions", []):
-        if not isinstance(item, dict):
-            continue
-        commands = item.get("commands") or []
-        if not commands:
-            continue
+    def _run_action(item: Dict[str, Any]) -> None:
+        if abort_event.is_set():
+            return
         action_type = str(item.get("action") or "")
         sync_id = str(item.get("sync_id") or "")
-        executed_actions += 1
+        with lock:
+            if abort_event.is_set():
+                return
+            stats["executed"] += 1
         action_ok = True
-
-        for argv in commands:
+        for argv in item.get("commands") or []:
+            if abort_event.is_set():
+                action_ok = False
+                break
             if not isinstance(argv, list) or not argv:
                 continue
             is_del = _is_delete_command(action_type, argv)
             cmd_ok = False
-            last_rc = -1
-            last_err = ""
-
             for attempt in range(max_retries + 1):
+                if abort_event.is_set():
+                    break
                 try:
                     proc = runner([str(a) for a in argv])
                     rc = int(getattr(proc, "returncode", 1))
                     stdout = str(getattr(proc, "stdout", "") or "")
                     stderr = str(getattr(proc, "stderr", "") or "")
                 except Exception as exc:
-                    rc = -1
-                    stdout = ""
-                    stderr = f"{type(exc).__name__}: {exc}"
+                    rc, stdout, stderr = -1, "", f"{type(exc).__name__}: {exc}"
 
                 blob = f"{stdout}\n{stderr}".strip()
-                last_rc = rc
                 last_err = (stderr or stdout).strip()[:300]
 
                 if _is_auth_error_blob(stdout, stderr, rc):
-                    if stderr.strip():
-                        print(stderr.strip(), file=sys.stderr)
-                    elif stdout.strip():
-                        print(stdout.strip(), file=sys.stderr)
-                    aborted_auth = True
+                    abort_event.set()
+                    if stderr.strip() or stdout.strip():
+                        print((stderr or stdout).strip(), file=sys.stderr)
+                    with lock:
+                        failures.append({"action": action_type, "sync_id": sync_id, "returncode": rc, "reason": "auth_error", "error": last_err})
                     action_ok = False
-                    failures.append(
-                        {
-                            "action": action_type,
-                            "sync_id": sync_id,
-                            "returncode": rc,
-                            "reason": "auth_error",
-                            "error": last_err,
-                        }
-                    )
                     break
 
                 if rc == 0:
@@ -2356,58 +2384,56 @@ def execute_sync_plan(
                     if not json_err:
                         cmd_ok = True
                         break
-                    rc = 1
-                    last_rc = 1
-                    blob = f"{json_err}\n{stderr}".strip()
-                    last_err = json_err[:300]
+                    rc, blob, last_err = 1, f"{json_err}\n{stderr}".strip(), json_err[:300]
 
                 if is_del and NOT_FOUND_RE.search(blob):
-                    tolerated_404 += 1
+                    with lock:
+                        stats["tolerated_404"] += 1
                     cmd_ok = True
                     break
 
                 if attempt < max_retries and RETRYABLE_ERROR_RE.search(blob):
-                    retries += 1
-                    sleep_fn(float(1 << attempt))
+                    with lock:
+                        stats["retries"] += 1
+                    sleep_fn(float(1 << attempt) + random.uniform(0.0, 0.25))
                     continue
 
-                if stderr.strip():
-                    print(stderr.strip(), file=sys.stderr)
-                elif last_err:
-                    print(last_err, file=sys.stderr)
+                if stderr.strip() or last_err:
+                    print((stderr.strip() or last_err), file=sys.stderr)
+                with lock:
+                    failures.append({"action": action_type, "sync_id": sync_id, "returncode": rc, "reason": "command_failed", "error": last_err})
                 action_ok = False
-                failures.append(
-                    {
-                        "action": action_type,
-                        "sync_id": sync_id,
-                        "returncode": last_rc,
-                        "reason": "command_failed",
-                        "error": last_err,
-                    }
-                )
                 break
-
-            if aborted_auth or not cmd_ok:
+            if abort_event.is_set() or not cmd_ok:
                 break
+        if action_ok and not abort_event.is_set():
+            with lock:
+                stats["succeeded"] += 1
 
-        if action_ok:
-            succeeded_actions += 1
-        if aborted_auth:
-            break
+    workers = 1 if len(executable) <= 1 else max(1, min(max_workers, len(executable)))
+    if workers == 1:
+        for item in executable:
+            _run_action(item)
+            if abort_event.is_set():
+                break
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_run_action, item) for item in executable]
+            concurrent.futures.wait(futs)
 
     return {
-        "ok": (not aborted_auth) and len(failures) == 0,
-        "aborted_auth": aborted_auth,
-        "executed_actions": executed_actions,
-        "succeeded_actions": succeeded_actions,
+        "ok": (not abort_event.is_set()) and len(failures) == 0,
+        "aborted_auth": abort_event.is_set(),
+        "executed_actions": stats["executed"],
+        "succeeded_actions": stats["succeeded"],
         "failed_actions": len(failures),
-        "retries": retries,
-        "tolerated_404": tolerated_404,
+        "retries": stats["retries"],
+        "tolerated_404": stats["tolerated_404"],
         "failures": failures,
     }
 
 
-def format_3lines_summary(data_dir: Path) -> str:
+def format_3lines_summary(data_dir: Path, *, ai_failed_reason: str = "") -> str:
     col_path = data_dir / "collected.json"
     plan_path = data_dir / "sync_plan.json"
 
@@ -2437,6 +2463,9 @@ def format_3lines_summary(data_dir: Path) -> str:
                 auth_warn.append("AI解析一部保留（次回自動再試行）")
         except Exception:
             pass
+
+    if ai_failed_reason and ai_failed_reason != "none":
+        auth_warn.append(f"AI劣化運転({ai_failed_reason})")
 
     created = 0
     updated = 0

@@ -14,16 +14,33 @@ Python 3 標準ライブラリのみで動作。
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
+import io
 import json
-import os
 import re
 import sys
-import tempfile
-import unicodedata
 from pathlib import Path
 from typing import Any
+
+import sync_common
+from sync_common import (
+    JST,
+    atomic_write_json,
+    cfg_bool as _cfg_bool,
+    cfg_int as _cfg_int,
+    compute_summary_date,
+    get_rollover_hour,
+    load_json_safe,
+    load_json_strict_dict,
+    now_jst,
+    parse_now_jst,
+    reconcile_timeline_assignments,
+    strip_subject_prefix,
+    valid_date_str as _valid_date_str,
+    valid_time_str as _valid_time_str,
+)
 
 SCHEMA_VERSION = 1
 DEFAULT_CACHE_TTL_DAYS = 30
@@ -43,12 +60,6 @@ NON_SUBJECT_SECTIONS = {
 }
 
 
-def get_rollover_hour(config: dict[str, Any]) -> int:
-    ms = config.get("morning_summary") if isinstance(config.get("morning_summary"), dict) else {}
-    raw_val = ms.get("evening_rollover_hour", config.get("evening_rollover_hour", DEFAULT_EVENING_ROLLOVER_HOUR))
-    return min(23, max(0, _cfg_int(raw_val, DEFAULT_EVENING_ROLLOVER_HOUR)))
-
-JST = dt.timezone(dt.timedelta(hours=9))
 
 DEFAULT_PERIOD_TIMES: dict[str, tuple[str, str]] = {
     "1": ("08:50", "09:35"),
@@ -72,7 +83,13 @@ IMPORTANT_LINE_RE = re.compile(
 )
 
 VOLATILE_NOISE_RE = re.compile(
-    r"(既読\s*\d+\s*人?|未読[:：]?\s*\d+\s*件?|\d+\s*件のコメント|閲覧数\s*\d+|見ました\s*既読(?:\s*\d+){0,2})"
+    r"(既読\s*\d+\s*人?|未読[:：]?\s*\d+\s*件?|\d+\s*件のコメント|閲覧数\s*\d+|"
+    r"見ました\s*既読(?:\s*\d+){0,2}|\d+\s*(?:秒|分|時間)前)"
+)
+
+# Classi の定型空メッセージ除外用
+CLASSI_EMPTY_BOILERPLATE_RE = re.compile(
+    r"^(?:お知らせ|アンケート|Webテスト|メッセージ|課題|投稿)はありません[。.]?$"
 )
 
 BOUNDARY_TAG_RE = re.compile(r"<\s*(/?)\s*(ocr_text|card_text)(?:[\s/][^>]*)?>", re.IGNORECASE)
@@ -96,122 +113,6 @@ CLASSI_POST_BOUNDARY_RE = re.compile(
     r"\d{1,2}月\d{1,2}日(?:\s*[（(][^）)]*[）)])?(?:\s+\d{1,2}:\d{2})?)(?=\s|$)"
 )
 
-
-def now_jst() -> dt.datetime:
-    return dt.datetime.now(JST)
-
-
-def parse_now_jst(now_str: str | None) -> dt.datetime:
-    if not now_str:
-        return now_jst()
-    raw = str(now_str).strip()
-    if raw.endswith(("Z", "z")):
-        raw = raw[:-1] + "+00:00"
-    parsed = dt.datetime.fromisoformat(raw)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=JST)
-    return parsed.astimezone(JST)
-
-
-def compute_summary_date(now: dt.datetime, rollover_hour: int) -> str:
-    target = now.date()
-    if now.hour >= rollover_hour:
-        target = target + dt.timedelta(days=1)
-    return target.isoformat()
-
-
-def atomic_write_json(path: Path, data: Any, *, compact: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(path.parent))
-    try:
-        os.chmod(tmp_name, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            if compact:
-                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-            else:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, path)
-        os.chmod(path, 0o600)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def _cfg_int(value: Any, default: int) -> int:
-    if isinstance(value, bool):
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _cfg_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in ("true", "1", "yes")
-    return False
-
-
-def _valid_date_str(value: Any) -> str | None:
-    if not value:
-        return None
-    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", str(value).strip())
-    if not m:
-        return None
-    try:
-        parsed = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    except ValueError:
-        return None
-    return parsed.isoformat() if 2000 <= parsed.year <= 2100 else None
-
-
-def _valid_time_str(value: Any) -> str | None:
-    if not value:
-        return None
-    m = re.match(r"^(\d{1,2}):(\d{2})(?::\d{2})?$", str(value).strip())
-    if not m:
-        return None
-    hour, minute = int(m.group(1)), int(m.group(2))
-    if hour == 24 and minute == 0:
-        return "23:59"
-    if 0 <= hour <= 23 and 0 <= minute <= 59:
-        return f"{hour:02d}:{minute:02d}"
-    return None
-
-
-def load_json_strict_dict(path: Path) -> dict[str, Any] | None:
-    """Return dict, or None if the file exists but is corrupt/not a dict."""
-    if not path.exists():
-        return {}
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception as exc:
-        print(f"ERROR: failed to load {path.name} ({type(exc).__name__})", file=sys.stderr)
-        return None
-    if not isinstance(data, dict):
-        print(f"ERROR: {path.name} is not a JSON object", file=sys.stderr)
-        return None
-    return data
-
-
-def load_json_safe(path: Path, default: Any) -> Any:
-    if not path.exists():
-        return default
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as exc:
-        print(f"WARN: failed to load {path.name} ({type(exc).__name__}); fallback to default", file=sys.stderr)
-        return default
 
 
 def normalize_for_hash(text: str) -> str:
@@ -281,13 +182,11 @@ def smart_trim(text: str, max_chars: int = DEFAULT_MAX_ITEM_CHARS) -> str:
     return result + "\n…(省略)"
 
 
-def split_classi_section_text(text: str, max_chunk_chars: int = 1200) -> list[str]:
-    """Classiの長文セクションを投稿・段落単位の独立チャンクへ分割し、個別キャッシュを可能にする。"""
+def split_classi_section_text(text: str, max_chunk_chars: int = DEFAULT_MAX_ITEM_CHARS) -> list[str]:
+    """Classiセクションを文字数にかかわらず投稿・段落単位の独立チャンクへ分割し、個別キャッシュを最大化する。"""
     cleaned = (text or "").replace("\r", "").strip()
     if not cleaned:
         return []
-    if len(cleaned) <= max_chunk_chars:
-        return [cleaned]
 
     raw_blocks: list[str] = []
     cur: list[str] = []
@@ -307,55 +206,44 @@ def split_classi_section_text(text: str, max_chunk_chars: int = 1200) -> list[st
         raw_blocks.append("\n".join(cur))
 
     chunks: list[str] = []
-    buf = ""
     for blk in raw_blocks:
-        if len(blk) > max_chunk_chars:
-            if buf:
-                chunks.append(buf)
-                buf = ""
-            sub_buf = ""
-            blk_lines = blk.splitlines()
-            first_ln = blk_lines[0] if blk_lines else ""
-            header = (
-                first_ln
-                if first_ln and CLASSI_POST_BOUNDARY_RE.match(first_ln) and len(first_ln) <= max_chunk_chars // 4
-                else ""
-            )
-            for raw_ln in blk_lines:
-                ln = raw_ln
-                if header and ln == header and not sub_buf:
-                    sub_buf = header
-                    continue
-                if sub_buf and len(sub_buf) + 1 + len(ln) <= max_chunk_chars:
-                    sub_buf += "\n" + ln
-                    continue
-                if sub_buf and sub_buf != header:
-                    chunks.append(sub_buf)
-                    sub_buf = ""
-                if sub_buf == header:
-                    sub_buf = ""
-                while ln:
-                    prefix = (header + "\n") if (header and ln != header and not ln.startswith(header)) else ""
-                    limit = max(1, max_chunk_chars - len(prefix))
-                    if len(ln) <= limit:
-                        sub_buf = prefix + ln
-                        ln = ""
-                        break
-                    chunks.append(prefix + ln[:limit])
-                    ln = ln[limit:]
-            if sub_buf:
-                chunks.append(sub_buf)
+        if CLASSI_EMPTY_BOILERPLATE_RE.match(blk.strip()):
             continue
-
-        if not buf:
-            buf = blk
-        elif len(buf) < 120 and len(buf) + 2 + len(blk) <= max_chunk_chars:
-            buf = buf + "\n\n" + blk
-        else:
-            chunks.append(buf)
-            buf = blk
-    if buf:
-        chunks.append(buf)
+        if len(blk) <= max_chunk_chars:
+            chunks.append(blk)
+            continue
+        sub_buf = ""
+        blk_lines = blk.splitlines()
+        first_ln = blk_lines[0] if blk_lines else ""
+        header = (
+            first_ln
+            if first_ln and CLASSI_POST_BOUNDARY_RE.match(first_ln) and len(first_ln) <= max_chunk_chars // 4
+            else ""
+        )
+        for raw_ln in blk_lines:
+            ln = raw_ln
+            if header and ln == header and not sub_buf:
+                sub_buf = header
+                continue
+            if sub_buf and len(sub_buf) + 1 + len(ln) <= max_chunk_chars:
+                sub_buf += "\n" + ln
+                continue
+            if sub_buf and sub_buf != header:
+                chunks.append(sub_buf)
+                sub_buf = ""
+            if sub_buf == header:
+                sub_buf = ""
+            while ln:
+                prefix = (header + "\n") if (header and ln != header and not ln.startswith(header)) else ""
+                limit = max(1, max_chunk_chars - len(prefix))
+                if len(ln) <= limit:
+                    sub_buf = prefix + ln
+                    ln = ""
+                    break
+                chunks.append(prefix + ln[:limit])
+                ln = ln[limit:]
+        if sub_buf and sub_buf != header:
+            chunks.append(sub_buf)
 
     return [c for c in chunks if c.strip()]
 
@@ -451,21 +339,6 @@ def normalize_subject(title: str, aliases: dict[str, str]) -> str:
     return out
 
 
-def strip_subject_prefix(title: str, subject: str) -> str:
-    out = (title or "").strip()
-    subj = (subject or "").strip()
-    if not out or not subj:
-        return out
-    escaped = re.escape(subj)
-    pattern = re.compile(rf"^{escaped}\s*(?:[:：/／\-－—]\s*|\s+)")
-    while True:
-        nxt = pattern.sub("", out, count=1).strip()
-        if not nxt or nxt == out:
-            break
-        out = nxt
-    return out
-
-
 def collapse_duplicate_subject_prefix(title: str, subject: str) -> str:
     out = (title or "").strip()
     subj = (subject or "").strip()
@@ -546,7 +419,7 @@ def prune_cache(cache: dict[str, Any], now: dt.datetime, ttl_days: int, max_item
             ts = now
             v = dict(v)
             v["lastAccessedAt"] = now.isoformat()
-        entry_cutoff = now - dt.timedelta(days=min(ttl_days, 3)) if v.get("empty") else cutoff
+        entry_cutoff = now - dt.timedelta(days=min(ttl_days, 14)) if v.get("empty") else cutoff
         if ts >= entry_cutoff:
             kept[k] = v
 
@@ -704,6 +577,7 @@ def extract_items_from_raw(
     raw: dict[str, Any],
     base_date: dt.date,
     aliases: dict[str, str] | None = None,
+    max_chunk_chars: int = DEFAULT_MAX_ITEM_CHARS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     bypassed_assignments: list[dict[str, Any]] = []
     unstructured_items: list[dict[str, Any]] = []
@@ -765,6 +639,10 @@ def extract_items_from_raw(
             subject = normalize_subject(str(course_tl.get("course") or course_tl.get("subject") or "").strip(), alias_map)
             for entry in course_tl.get("entries") or []:
                 if not isinstance(entry, str) or not entry.strip():
+                    continue
+                body_check = TIMELINE_HEADER_RE.sub("", entry.strip()).strip()
+                body_check = TIMELINE_DATE_PREFIX_RE.sub("", body_check).strip()
+                if not re.sub(r"[\s:：・\-/()（）]+", "", body_check):
                     continue
                 posted_at, is_ocr_only, ocr_conf = _parse_timeline_entry_str(entry)
                 unstructured_items.append(
@@ -869,7 +747,7 @@ def extract_items_from_raw(
         if isinstance(sections, dict):
             for sec_name, sec_items in sections.items():
                 if isinstance(sec_items, str) and sec_items.strip():
-                    for chunk in split_classi_section_text(sec_items):
+                    for chunk in split_classi_section_text(sec_items, max_chunk_chars=max_chunk_chars):
                         unstructured_items.append(
                             {
                                 "source": f"classi_{sec_name}",
@@ -885,7 +763,7 @@ def extract_items_from_raw(
                 elif isinstance(sec_items, dict):
                     text = str(sec_items.get("text") or "").strip()
                     sec_url = str(sec_items.get("url") or "")
-                    for chunk in split_classi_section_text(text):
+                    for chunk in split_classi_section_text(text, max_chunk_chars=max_chunk_chars):
                         unstructured_items.append(
                             {
                                 "source": f"classi_{sec_name}",
@@ -1008,91 +886,23 @@ def parse_ai_json_text(raw_text: str) -> dict[str, Any]:
     raise ValueError("AI output JSON must contain a 'results' list")
 
 
-_RECONCILE_TAG_PREFIX_RE = re.compile(
-    r"^(?:\[(?:提出済|遅れ|Classi課題|ロイロ課題|学校課題|Classi|OCR要確認)\]\s*)+"
-)
-
-
-def _norm_reconcile_text(value: Any) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")).strip()).lower()
-
-
-def _norm_reconcile_title(title: Any, subject: Any) -> str:
-    cleaned = _RECONCILE_TAG_PREFIX_RE.sub("", str(title or "").strip()).strip()
-    cleaned = strip_subject_prefix(cleaned, str(subject or "").strip())
-    cleaned = _RECONCILE_TAG_PREFIX_RE.sub("", cleaned).strip()
-    return _norm_reconcile_text(cleaned)
-
-
-def reconcile_timeline_assignments(assignments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Reconcile loilo_timeline assignments against loilo_submission boxes by (subject, due_date)."""
-    submission_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for item in assignments:
-        if not isinstance(item, dict):
-            continue
-        src = str(item.get("source") or "").strip().lower()
-        due = _valid_date_str(item.get("due_date"))
-        if src != "loilo_submission" or not due:
-            continue
-        if "submission_verified" in item and not _cfg_bool(item.get("submission_verified")):
-            continue
-        subj_key = _norm_reconcile_text(item.get("subject"))
-        submission_groups.setdefault((subj_key, due), []).append(item)
-
-    reconciled: list[dict[str, Any]] = []
-    for item in assignments:
-        if not isinstance(item, dict):
-            continue
-        src = str(item.get("source") or "").strip().lower()
-        if src != "loilo_timeline":
-            reconciled.append(item)
-            continue
-
-        updated = dict(item)
-        due = _valid_date_str(updated.get("due_date"))
-        subj_key = _norm_reconcile_text(updated.get("subject"))
-        candidates = submission_groups.get((subj_key, due), []) if due else []
-        matched: list[dict[str, Any]] = []
-        if candidates:
-            tl_norm = _norm_reconcile_title(updated.get("title"), updated.get("subject"))
-            tl_nums = set(re.findall(r"\d+", tl_norm))
-            for box in candidates:
-                box_norm = _norm_reconcile_title(box.get("title"), box.get("subject"))
-                box_nums = set(re.findall(r"\d+", box_norm))
-                if (box_nums and tl_nums and (box_nums.issubset(tl_nums) or tl_nums.issubset(box_nums))) or (
-                    len(box_norm) >= 3 and len(tl_norm) >= 3 and (box_norm in tl_norm or tl_norm in box_norm)
-                ):
-                    matched.append(box)
-        if matched:
-            all_submitted = all(_cfg_bool(b.get("submitted", False)) for b in matched)
-            updated["submission_verified"] = True
-            if all_submitted:
-                updated["submitted"] = True
-            else:
-                unsubmitted_boxes = [b for b in matched if not _cfg_bool(b.get("submitted", False))]
-                if unsubmitted_boxes and all(str(b.get("external_id") or "").strip() for b in unsubmitted_boxes):
-                    updated["reconciled_external_ids"] = list(
-                        dict.fromkeys(str(b.get("external_id") or "").strip() for b in unsubmitted_boxes)
-                    )
-        else:
-            updated["submission_verified"] = False
-        reconciled.append(updated)
-    return reconciled
-
-
-def cmd_check_state(args: argparse.Namespace) -> int:
-    raw = load_json_safe(Path(args.raw), {})
-    last_state = load_json_safe(Path(args.last_state), {})
-    config = load_json_safe(Path(args.config), {})
+def evaluate_state(
+    *,
+    raw_path: Path,
+    last_state_path: Path,
+    config: dict[str, Any],
+    force: bool = False,
+    now_str: str = "",
+) -> dict[str, Any]:
+    raw = load_json_safe(raw_path, {})
+    last_state = load_json_safe(last_state_path, {})
     if not isinstance(raw, dict):
         raw = {}
     if not isinstance(last_state, dict):
         last_state = {}
-    if not isinstance(config, dict):
-        config = {}
 
     rollover = get_rollover_hour(config)
-    now = parse_now_jst(args.now)
+    now = parse_now_jst(now_str)
     cur_run_date = now.date().isoformat()
     summary_date = compute_summary_date(now, rollover)
 
@@ -1106,10 +916,9 @@ def cmd_check_state(args: argparse.Namespace) -> int:
     classi_ok = isinstance(raw.get("classi"), dict) and raw["classi"].get("status", "ok") == "ok"
     loilo_ok = isinstance(raw.get("loilo"), dict) and raw["loilo"].get("status", "ok") == "ok"
     both_ok = classi_ok and loilo_ok
-
     run_date_changed = bool(prev_run_date and cur_run_date != prev_run_date)
 
-    if args.force:
+    if force:
         state = "needs_prepare"
     elif both_ok and cur_hash and cur_hash == prev_hash and summary_date == prev_summary_date and not run_date_changed:
         state = "noop"
@@ -1118,37 +927,53 @@ def cmd_check_state(args: argparse.Namespace) -> int:
     else:
         state = "needs_prepare"
 
-    print(
-        json.dumps(
-            {
-                "state": state,
-                "run_date": cur_run_date,
-                "summary_date": summary_date,
-                "content_hash": cur_hash,
-                "both_ok": both_ok,
-            },
-            ensure_ascii=False,
-        )
+    return {
+        "state": state,
+        "run_date": cur_run_date,
+        "summary_date": summary_date,
+        "content_hash": cur_hash,
+        "both_ok": both_ok,
+    }
+
+
+def cmd_check_state(args: argparse.Namespace) -> int:
+    config = load_json_safe(Path(args.config), {})
+    if not isinstance(config, dict):
+        config = {}
+    result = evaluate_state(
+        raw_path=Path(args.raw),
+        last_state_path=Path(args.last_state),
+        config=config,
+        force=bool(args.force),
+        now_str=args.now or "",
     )
+    print(json.dumps(result, ensure_ascii=False))
     return 0
+
+
+def refresh_summary_file(col_path: Path, *, config: dict[str, Any], now_str: str = "") -> bool:
+    col = load_json_safe(col_path, None)
+    if not isinstance(col, dict) or not isinstance(col.get("assignments"), list):
+        return False
+    now = parse_now_jst(now_str)
+    col["collected_at"] = now.isoformat()
+    col["run_date"] = now.date().isoformat()
+    col["summary_date"] = compute_summary_date(now, get_rollover_hour(config))
+    atomic_write_json(col_path, col)
+    return True
 
 
 def cmd_refresh_summary(args: argparse.Namespace) -> int:
     """summary_only 時に collected.json の collected_at / run_date を現在 JST へ更新する。"""
     col_path = Path(args.collected)
-    col = load_json_safe(col_path, None)
-    if not isinstance(col, dict) or not isinstance(col.get("assignments"), list):
-        print("ERROR: collected.json not found or invalid", file=sys.stderr)
-        return 1
-    now = parse_now_jst(args.now)
     config = load_json_safe(Path(args.config), {}) if args.config else {}
     if not isinstance(config, dict):
         config = {}
-    col["collected_at"] = now.isoformat()
-    col["run_date"] = now.date().isoformat()
-    col["summary_date"] = compute_summary_date(now, get_rollover_hour(config))
-    atomic_write_json(col_path, col)
-    print(json.dumps({"ok": True, "collected_at": col["collected_at"], "run_date": col["run_date"]}, ensure_ascii=False))
+    if not refresh_summary_file(col_path, config=config, now_str=args.now or ""):
+        print("ERROR: collected.json not found or invalid", file=sys.stderr)
+        return 1
+    col = load_json_safe(col_path, {})
+    print(json.dumps({"ok": True, "collected_at": col.get("collected_at"), "run_date": col.get("run_date")}, ensure_ascii=False))
     return 0
 
 
@@ -1156,7 +981,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     raw = load_json_strict_dict(Path(args.raw))
     if raw is None:
         return 1
-    config = load_json_safe(Path(args.config), {})
+    config_data = getattr(args, "config_data", None)
+    config = dict(config_data) if isinstance(config_data, dict) else load_json_safe(Path(args.config), {})
     if not isinstance(config, dict):
         config = {}
     cache_path = Path(args.cache)
@@ -1169,8 +995,15 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     max_ai_input_chars = max(1000, _cfg_int(config.get("max_ai_input_chars", DEFAULT_MAX_AI_INPUT_CHARS), DEFAULT_MAX_AI_INPUT_CHARS))
     max_ai_input_bytes = max(2000, _cfg_int(config.get("max_ai_input_bytes", DEFAULT_MAX_AI_INPUT_BYTES), DEFAULT_MAX_AI_INPUT_BYTES))
     aliases = config.get("subject_aliases") if isinstance(config.get("subject_aliases"), dict) else {}
+    prompt_path = getattr(args, "prompt", "") or ""
+    prompt_hash = ""
+    if prompt_path:
+        try:
+            prompt_hash = hashlib.sha256(Path(prompt_path).read_bytes()).hexdigest()[:8]
+        except OSError:
+            prompt_hash = ""
     config_fingerprint = hashlib.sha256(
-        json.dumps({"aliases": aliases, "max_chars": max_chars}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        json.dumps({"prompt": prompt_hash, "max_chars": max_chars}, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:8]
 
     run_date_str = str(raw.get("run_date") or now.date().isoformat())
@@ -1184,7 +1017,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     entries = cache["entries"]
     failures = cache.get("failures", {})
 
-    bypassed_assignments, unstructured_items = extract_items_from_raw(raw, base_date=base_date, aliases=aliases)
+    bypassed_assignments, unstructured_items = extract_items_from_raw(raw, base_date=base_date, aliases=aliases, max_chunk_chars=max_chars)
 
     cached_assignments: list[dict[str, Any]] = []
     cached_events: list[dict[str, Any]] = []
@@ -1214,7 +1047,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         if item_hash in entries:
             cached_count += 1
             entry = entries[item_hash]
-            if not entry.get("empty"):
+            if not entry.get("empty") and str(entry.get("lastAccessedAt", ""))[:10] != now.date().isoformat():
                 entries[item_hash] = {**entry, "lastAccessedAt": now.isoformat()}
             for key, sink in (
                 ("assignments", cached_assignments),
@@ -1256,8 +1089,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         candidate_obj: dict[str, Any] = {
             "ref_id": candidate_ref_id,
             "source": item["source"],
-            "subject": item["subject"],
         }
+        if item["subject"] not in NON_SUBJECT_SECTIONS:
+            candidate_obj["subject"] = item["subject"]
         if item["posted_at"]:
             candidate_obj["posted_at"] = item["posted_at"]
         if item["is_ocr_only"]:
@@ -1266,11 +1100,11 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             candidate_obj["ocr_conf"] = item["ocr_conf"]
         candidate_obj["text"] = trimmed
         est_bytes = len(json.dumps(candidate_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
-        if (
-            max_ai_items <= 0
-            or len(ai_items) >= max_ai_items
-            or (ai_items and ai_chars_budget + est_chars > max_ai_input_chars)
-            or (ai_items and ai_bytes_budget + est_bytes > max_ai_input_bytes)
+        if max_ai_items <= 0 or len(ai_items) >= max_ai_items:
+            batch_truncated = True
+            break
+        if (ai_items and ai_chars_budget + est_chars > max_ai_input_chars) or (
+            ai_items and ai_bytes_budget + est_bytes > max_ai_input_bytes
         ):
             batch_truncated = True
             continue
@@ -1292,7 +1126,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         }
 
     if not (cache_path.exists() and cache == loaded_cache):
-        atomic_write_json(cache_path, cache)
+        atomic_write_json(cache_path, cache, compact=True)
 
     needs_ai = len(ai_items) > 0
     classi_raw = raw.get("classi") if isinstance(raw.get("classi"), dict) else {}
@@ -1387,7 +1221,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
     meta = load_json_strict_dict(Path(args.meta))
     if meta is None:
         return 1
-    config = load_json_safe(Path(args.config), {})
+    config_data = getattr(args, "config_data", None)
+    config = dict(config_data) if isinstance(config_data, dict) else load_json_safe(Path(args.config), {})
     if not isinstance(config, dict):
         config = {}
     cache_path = Path(args.cache)
@@ -1638,6 +1473,86 @@ def cmd_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_prepare(
+    *,
+    raw_path: Path,
+    cache_path: Path,
+    config: dict[str, Any],
+    timetable_path: Path | None = None,
+    prompt_path: Path | None = None,
+    out_input: Path,
+    out_meta: Path,
+    out_collected: Path,
+    now_str: str = "",
+) -> dict[str, Any] | None:
+    """stage2_runner 向け接続調整: cmd_prepare をラップし結果 dict を返す（失敗時 None）。"""
+    args = argparse.Namespace(
+        raw=str(raw_path),
+        cache=str(cache_path),
+        config="",
+        config_data=config if isinstance(config, dict) else {},
+        timetable=str(timetable_path) if timetable_path else "",
+        prompt=str(prompt_path) if prompt_path else "",
+        out_input=str(out_input),
+        out_meta=str(out_meta),
+        out_collected=str(out_collected),
+        now=now_str or "",
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cmd_prepare(args)
+    if rc != 0:
+        return None
+    try:
+        result = json.loads(buf.getvalue().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    return {
+        "needs_ai": bool(result.get("needs_ai")),
+        "ai_input_chars": int(result.get("ai_input_chars") or 0),
+        "batch_truncated": bool(result.get("batch_truncated")),
+    }
+
+
+def run_merge(
+    *,
+    meta_path: Path,
+    ai_output_path: Path | None = None,
+    ai_failed: bool = False,
+    cache_path: Path,
+    config: dict[str, Any],
+    out_collected: Path,
+    ai_input_chars: int = 0,
+    now_str: str = "",
+) -> dict[str, Any] | None:
+    """stage2_runner 向け接続調整: cmd_merge をラップし結果 dict を返す（失敗時 None）。"""
+    args = argparse.Namespace(
+        meta=str(meta_path),
+        ai_output=str(ai_output_path) if ai_output_path else "",
+        ai_failed=bool(ai_failed) or ai_output_path is None,
+        cache=str(cache_path),
+        config="",
+        config_data=config if isinstance(config, dict) else {},
+        out_collected=str(out_collected),
+        ai_input_chars=int(ai_input_chars or 0),
+        now=now_str or "",
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cmd_merge(args)
+    if rc != 0:
+        return None
+    try:
+        result = json.loads(buf.getvalue().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    return {"ai_partial_failure": bool(result.get("ai_partial_failure"))}
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="school-sync token optimization preprocessor")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1659,6 +1574,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--cache", required=True)
     p_prep.add_argument("--config", required=True)
     p_prep.add_argument("--timetable", default="")
+    p_prep.add_argument("--prompt", default="")
     p_prep.add_argument("--out-input", required=True)
     p_prep.add_argument("--out-meta", required=True)
     p_prep.add_argument("--out-collected", required=True)
@@ -1677,8 +1593,8 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main() -> int:
-    args = build_parser().parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     if args.cmd == "check-state":
         return cmd_check_state(args)
     if args.cmd == "refresh-summary":

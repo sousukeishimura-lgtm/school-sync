@@ -8,6 +8,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 
+process.env.SCHOOL_SYNC_FAST_SLEEP = '1';
+
 const require = createRequire(import.meta.url);
 const {
   URLS,
@@ -1757,7 +1759,7 @@ test('audit F-H2: fetchLoilo handles mid-crawl session expiry, zero visited cour
       },
     };
     const ctx1 = { async storageState() { storageCalls1 += 1; throw new Error('mock'); } };
-    const res1 = await fetchLoilo(page1, ctx1, {}, { smokeOnly: false });
+    const res1 = await fetchLoilo(page1, ctx1, {}, { smokeOnly: false, ocrEnabled: false });
     assert.equal(res1.status, 'auth_required');
     assert.equal(res1.logged_in, false);
     assert.equal(storageCalls1, 1); // only initial loginLoiloIfNeeded check, not post-crawl
@@ -1784,7 +1786,7 @@ test('audit F-H2: fetchLoilo handles mid-crawl session expiry, zero visited cour
       },
     };
     const ctx2 = { async storageState() { storageCalls2 += 1; throw new Error('mock'); } };
-    const res2 = await fetchLoilo(page2, ctx2, {}, { smokeOnly: false });
+    const res2 = await fetchLoilo(page2, ctx2, {}, { smokeOnly: false, ocrEnabled: false });
     assert.equal(res2.status, 'error');
     assert.equal(res2.visited_courses.length, 0);
     assert.equal(storageCalls2, 1);
@@ -1819,7 +1821,7 @@ test('audit F-H2: fetchLoilo handles mid-crawl session expiry, zero visited cour
       },
     };
     const ctx3 = { async storageState() { throw new Error('mock'); } };
-    const res3 = await fetchLoilo(page3, ctx3, {}, { smokeOnly: false });
+    const res3 = await fetchLoilo(page3, ctx3, {}, { smokeOnly: false, ocrEnabled: false });
     assert.equal(res3.status, 'ok');
     assert.deepEqual(res3.visited_courses, ['数学']);
   } finally {
