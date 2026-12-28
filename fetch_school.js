@@ -100,6 +100,9 @@ const HEADLESS = LOGIN_LOILO_ONLY ? false : process.env.HEADLESS !== 'false';
 // 時刻・テキスト整形ユーティリティ（テスト対象）
 // ============================================================
 function sleep(ms) {
+  if (process.env.SCHOOL_SYNC_FAST_SLEEP === '1' || ms <= 0) {
+    return new Promise((resolve) => setImmediate(resolve));
+  }
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
@@ -668,12 +671,10 @@ function cleanOcrText(raw, maxChars = OCR_MAX_TEXT_CHARS) {
     .map((line) => {
       let l = line.replace(/[ \t]+/g, ' ').trim();
       // Collapse Tesseract's inter-character spaces between Japanese/CJK characters
-      for (let pass = 0; pass < 2; pass++) {
-        l = l.replace(
-          /([\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF])\s+([\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF])/g,
-          '$1$2'
-        );
-      }
+      l = l.replace(
+        /([\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF])\s+(?=[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF])/g,
+        '$1'
+      );
       return l;
     })
     .filter((l) => l.length >= 2 && /[A-Za-z0-9\u3040-\u30FF\u4E00-\u9FFF]/.test(l));
@@ -1654,6 +1655,7 @@ async function fetchClassi(page, creds, smokeOnly) {
       async ({ moreText, linkSelector }) => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         for (let round = 0; round < 20; round++) {
+          if ((document.body ? document.body.innerText.length : 0) >= 16500) break;
           const more = Array.from(document.querySelectorAll('a, button, span')).find(
             (el) => el.textContent && el.textContent.trim() === moreText && el.offsetParent !== null
           );
@@ -1814,6 +1816,9 @@ async function loginLoiloIfNeeded(page, context, creds, options = {}) {
 }
 
 async function fetchLoilo(page, context, creds, options = {}) {
+  const ocrEnabled = options.ocrEnabled !== undefined ? Boolean(options.ocrEnabled) : OCR_ENABLED;
+  const pastDays = loadSyncWindowPastDays();
+  let captureTimelineImages = false;
   const result = {
     status: 'ok',
     detail: '',
@@ -1825,7 +1830,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
     active_submissions: [],
     recent_timeline: [],
     ocr_stats: {
-      enabled: OCR_ENABLED,
+      enabled: ocrEnabled,
       candidates: 0,
       direct_text: 0,
       direct_pdf: 0,
@@ -1887,7 +1892,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
   let courseResponseBytes = 0;
   let imageListenerAttached = false;
   const onImageResponse = async (res) => {
-    if (!OCR_ENABLED) return;
+    if (!ocrEnabled || !captureTimelineImages) return;
     try {
       if (res.status() !== 200) return;
       const u = res.url();
@@ -1970,9 +1975,9 @@ async function fetchLoilo(page, context, creds, options = {}) {
       return result;
     }
 
-    ocrCache = OCR_ENABLED ? loadOcrCache(OCR_CACHE_FILE) : {};
-    ocrRecognizer = OCR_ENABLED ? createLocalOcrRecognizer() : null;
-    if (OCR_ENABLED) {
+    ocrCache = ocrEnabled ? loadOcrCache(OCR_CACHE_FILE) : {};
+    ocrRecognizer = ocrEnabled ? createLocalOcrRecognizer() : null;
+    if (ocrEnabled) {
       page.on('response', onImageResponse);
       imageListenerAttached = true;
     }
@@ -1981,6 +1986,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
       courseResponseBytes = 0;
       const meta = courseList.items[i];
       try {
+        captureTimelineImages = true;
         const courseData = await page.evaluate(
         async ({ idx, courseSel, tabSel }) => {
           const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2044,6 +2050,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
         },
         { idx: i, courseSel: SELECTORS.LOILO.COURSE_ITEM, tabSel: SELECTORS.LOILO.COURSE_MENU_TAB }
       );
+      captureTimelineImages = false;
 
       if (!courseData || courseData.missing) {
         const curUrl = typeof page.url === 'function' ? page.url() : '';
@@ -2059,7 +2066,6 @@ async function fetchLoilo(page, context, creds, options = {}) {
       result.visited_courses.push(meta.name);
 
       const subMain = extractLoiLoMainArea(courseData.subRaw);
-      const pastDays = loadSyncWindowPastDays();
       const activeBoxes = parseLoiLoRecentSubmissionBoxes(subMain, { pastDays });
 
       for (const box of activeBoxes) {
@@ -2188,7 +2194,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
           let gotDirectContent = false;
           const apiEntry = matchApiEntryForCard(card, apiEntries, usedApiIndices);
           const docId = apiEntry && apiEntry.share && apiEntry.share.document && apiEntry.share.document.id;
-          if (OCR_ENABLED && docId && loiloAuthToken) {
+          if (ocrEnabled && docId && loiloAuthToken) {
             const directRes = await extractDirectCardContent({
               fetchLnfragmentFn: () =>
                 fetchBufferInPageOmitCredentials(
@@ -2233,7 +2239,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
           recentLines.push(entryLine);
 
           // 元テキストが取得できなかった画像・写真カードのみローカル OCR へフォールバック
-          if (!gotDirectContent && OCR_ENABLED && Array.isArray(card.thumbUrls) && card.thumbUrls.length > 0) {
+          if (!gotDirectContent && ocrEnabled && Array.isArray(card.thumbUrls) && card.thumbUrls.length > 0) {
             result.ocr_stats.ocr_fallback += 1;
             const tsMs = parseTimelineDateMs(card.dateText);
             for (const thumbUrl of card.thumbUrls) {
@@ -2295,6 +2301,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
         });
       }
       } catch (courseErr) {
+        captureTimelineImages = false;
         const curUrl = typeof page.url === 'function' ? page.url() : '';
         if (isLoiLoLoginUrl(curUrl)) {
           result.status = 'auth_required';
@@ -2323,7 +2330,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
     }
 
     // 全科目巡回完了後、保持済み候補を投稿日時の新しい順（降順）にソートして上限付きで直列OCRを実行
-    if (OCR_ENABLED && ocrRecognizer && pendingOcrJobs.length > 0) {
+    if (ocrEnabled && ocrRecognizer && pendingOcrJobs.length > 0) {
       const { entryOcrMap, cacheMutated } = await processPendingOcrJobs({
         pendingJobs: pendingOcrJobs,
         cache: ocrCache,
@@ -2345,6 +2352,7 @@ async function fetchLoilo(page, context, creds, options = {}) {
       }
     }
   } finally {
+    captureTimelineImages = false;
     if (typeof page.off === 'function') {
       page.off('request', onLoiloApiRequest);
       page.off('response', onLoiloApiResponse);
@@ -2920,21 +2928,36 @@ async function main() {
       return;
     }
 
+    const classiPage = page;
+    const loiloPage = await context.newPage();
+    loiloPage.setDefaultTimeout(30000);
+
+    // 不要アセット（フォント・メディア・CSS）を遮断して高速化
+    const blockNonEssential = (route) => {
+      const rt = route.request().resourceType();
+      if (rt === 'font' || rt === 'media') return route.abort();
+      return route.continue();
+    };
+    await classiPage.route('**/*', blockNonEssential).catch(() => {});
+    await loiloPage.route('**/*', blockNonEssential).catch(() => {});
+
+    const [classiSettled, loiloSettled] = await Promise.allSettled([
+      fetchClassi(classiPage, creds, SMOKE_ONLY),
+      fetchLoilo(loiloPage, context, creds, { smokeOnly: SMOKE_ONLY }),
+    ]);
+
     let classi;
     let classiFatalErr = null;
-    try {
-      classi = await fetchClassi(page, creds, SMOKE_ONLY);
-      if (classi.logged_in) {
-        await saveStorageStateSecure(context);
-      }
-    } catch (classiErr) {
-      classiFatalErr = classiErr;
-      const errMsg = String(classiErr && classiErr.message ? classiErr.message : classiErr);
+    if (classiSettled.status === 'fulfilled') {
+      classi = classiSettled.value;
+    } else {
+      classiFatalErr = classiSettled.reason;
+      const errMsg = String(classiFatalErr && classiFatalErr.message ? classiFatalErr.message : classiFatalErr);
       console.error(`WARN: fetchClassi failed; continuing to Loilo (${errMsg})`);
       classi = {
         status: 'error',
         detail: `Navigation/fetch error: ${errMsg}`,
-        final_url: page.url(),
+        final_url: classiPage.url(),
         title: '',
         logged_in: false,
         sections: {},
@@ -2942,18 +2965,13 @@ async function main() {
       };
     }
 
-    // Classi 巡回後の SPA 残留処理・アンロード停滞を防ぐため、ロイロ取得は新規タブで実行する
-    await page.close().catch(() => {});
-    const loiloPage = await context.newPage();
-    loiloPage.setDefaultTimeout(30000);
-
     let loilo;
     let loiloFatalErr = null;
-    try {
-      loilo = await fetchLoilo(loiloPage, context, creds, { smokeOnly: SMOKE_ONLY });
-    } catch (loiloErr) {
-      loiloFatalErr = loiloErr;
-      const errMsg = String(loiloErr && loiloErr.message ? loiloErr.message : loiloErr);
+    if (loiloSettled.status === 'fulfilled') {
+      loilo = loiloSettled.value;
+    } else {
+      loiloFatalErr = loiloSettled.reason;
+      const errMsg = String(loiloFatalErr && loiloFatalErr.message ? loiloFatalErr.message : loiloFatalErr);
       console.error(`WARN: fetchLoilo failed (${errMsg})`);
       loilo = {
         status: 'error',
@@ -2966,6 +2984,11 @@ async function main() {
         active_submissions: [],
         recent_timeline: [],
       };
+    }
+
+    // 成功時は両方完了後に 1 回だけ storageState を保存
+    if ((classi && classi.logged_in) || (loilo && loilo.logged_in)) {
+      await saveStorageStateSecure(context);
     }
 
     if (classiFatalErr && loiloFatalErr) {
@@ -2998,7 +3021,10 @@ async function main() {
     };
 
     writeFileSecure(OUTPUT_JSON_FILE, JSON.stringify(payload, null, 2) + '\n');
-    writeFileSecure(OUTPUT_TXT_FILE, formatSchoolRawText(payload));
+    // school_raw.txt はオプトイン（WRITE_RAW_TXT=true のみ）
+    if (process.env.WRITE_RAW_TXT === 'true') {
+      writeFileSecure(OUTPUT_TXT_FILE, formatSchoolRawText(payload));
+    }
 
     console.log(
       JSON.stringify({

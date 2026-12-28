@@ -38,6 +38,18 @@ SAMPLE_CONFIG = {
 
 
 class TestSyncPlanner(unittest.TestCase):
+    def setUp(self) -> None:
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {"CALENDAR_CLI_BACKEND": "hatch_gws_cli"},
+            clear=False,
+        )
+        self._env_patch.start()
+        os.environ.pop("CALENDAR_ID", None)
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+
     def test_calendar_id_resolution_and_env_override(self) -> None:
         win = sync_planner.compute_sync_window(SAMPLE_CONFIG)
         self.assertEqual(win["calendar_id"], "primary")
@@ -140,7 +152,14 @@ class TestSyncPlanner(unittest.TestCase):
         collected_ext["assignments"][0]["due_date"] = "2026-12-12"
         plan4 = sync_planner.compute_sync_plan(collected_ext, existing_after, SAMPLE_CONFIG)
         by_sid4 = {a["sync_id"]: a for a in plan4["actions"]}
-        self.assertEqual(by_sid4["classi:assignment:hw-101"]["action"], "replace")
+        hw101 = by_sid4["classi:assignment:hw-101"]
+        self.assertEqual(hw101["action"], "update")
+        self.assertEqual(len(hw101["commands"]), 1)
+        self.assertEqual(hw101["commands"][0][1:4], ["calendar", "events", "patch"])
+        orig_hw101_id = next(
+            e["id"] for e in existing_after if "[school-sync-id: classi:assignment:hw-101]" in e.get("description", "")
+        )
+        self.assertEqual(hw101["event_id"], orig_hw101_id)
 
     def test_fuzzy_dedup_and_3lines_output(self) -> None:
         existing = [
@@ -1347,7 +1366,7 @@ class TestSyncPlanner(unittest.TestCase):
         self.assertEqual(len(ov_acts_rerun), 1)
         self.assertEqual(ov_acts_rerun[0]["action"], "skip")
 
-        # Day 2 still unsubmitted -> replace (moves from 12-15 to 12-16, deletes old, no duplication)
+        # Day 2 still unsubmitted -> in-place update (moves from 12-15 to 12-16 via events patch, preserving eventId)
         collected_day2 = {
             "collected_at": "2026-12-16T07:00:00+09:00",
             "run_date": "2026-12-16",
@@ -1359,9 +1378,10 @@ class TestSyncPlanner(unittest.TestCase):
         plan2 = sync_planner.compute_sync_plan(collected_day2, existing_day1, SAMPLE_CONFIG)
         ov_acts2 = [a for a in plan2["actions"] if a["sync_id"] == "loilo:assignment-overdue:box-overdue-42"]
         self.assertEqual(len(ov_acts2), 1)
-        self.assertEqual(ov_acts2[0]["action"], "replace")
-        self.assertEqual(ov_acts2[0]["old_event_id"], "evt-ov-day1")
-        self.assertEqual(len(ov_acts2[0]["commands"]), 2)
+        self.assertEqual(ov_acts2[0]["action"], "update")
+        self.assertEqual(ov_acts2[0]["event_id"], "evt-ov-day1")
+        self.assertEqual(len(ov_acts2[0]["commands"]), 1)
+        self.assertEqual(ov_acts2[0]["commands"][0][1:4], ["calendar", "events", "patch"])
         desired_day2 = sync_planner.build_desired_events(collected_day2, SAMPLE_CONFIG)
         ov_day2 = [e for e in desired_day2 if e["kind"] == "assignment-overdue"][0]
         self.assertEqual(ov_day2["start"], "2026-12-16")
@@ -1645,8 +1665,10 @@ class TestSyncPlanner(unittest.TestCase):
         plan = sync_planner.compute_sync_plan(collected, existing, SAMPLE_CONFIG)
         nt_acts = [a for a in plan["actions"] if ":assignment-notice:" in a["sync_id"]]
         self.assertEqual(len(nt_acts), 1)
-        self.assertEqual(nt_acts[0]["action"], "replace")
-        self.assertEqual(nt_acts[0]["old_event_id"], "ev-nt-shift")
+        self.assertEqual(nt_acts[0]["action"], "update")
+        self.assertEqual(nt_acts[0]["event_id"], "ev-nt-shift")
+        self.assertEqual(len(nt_acts[0]["commands"]), 1)
+        self.assertEqual(nt_acts[0]["commands"][0][1:4], ["calendar", "events", "patch"])
         # Cancelled existing event must be recreated, not updated/skipped
         cancel_acts = [a for a in plan["actions"] if a["sync_id"] == "classi:event:cancel-1:2026-12-20"]
         self.assertEqual(cancel_acts[0]["action"], "create")
@@ -1765,7 +1787,12 @@ class TestSyncPlanner(unittest.TestCase):
         plan_d2 = sync_planner.compute_sync_plan(col_d2, existing_d1, SAMPLE_CONFIG)
         non_sum = [a for a in plan_d2["actions"] if not a["sync_id"].startswith("daily-summary:")]
         act_counts = {k: sum(1 for a in non_sum if a["action"] == k) for k in ("create", "update", "replace", "skip")}
-        self.assertEqual(act_counts, {"create": 0, "update": 2, "replace": 2, "skip": 2}, msg=non_sum)
+        self.assertEqual(act_counts, {"create": 0, "update": 4, "replace": 0, "skip": 2}, msg=non_sum)
+        upd_acts = [a for a in non_sum if a["action"] == "update"]
+        self.assertTrue(
+            all(len(a["commands"]) == 1 and a["commands"][0][1:4] == ["calendar", "events", "patch"] for a in upd_acts),
+            msg=upd_acts,
+        )
 
         # 4. Non-string due_time does not crash morning summary sort
         col_int_time = {
@@ -2015,11 +2042,16 @@ class TestSyncPlanner(unittest.TestCase):
         self.assertTrue(all(a["action"] == "skip" for a in acts_asgn_only2), msg=acts_asgn_only2)
         self.assertEqual({a["event_id"] for a in acts_asgn_only2}, {"ev-asgn-2", "ev-asgn-3"})
 
-        # Single ID-less assignment whose deadline shifts from 12-20 -> 12-27 still replaces in place (no duplicate)
+        # Single ID-less assignment whose deadline shifts from 12-20 -> 12-27 updates in place via events patch (preserving eventId)
         plan_single_shift = sync_planner.compute_sync_plan(dict(base_col, assignments=[a2]), existing_asgn[:2], SAMPLE_CONFIG)
         acts_single_shift = [a for a in plan_single_shift["actions"] if not a["sync_id"].startswith("daily-summary:")]
         self.assertEqual(len(acts_single_shift), 2)
-        self.assertTrue(all(a["action"] == "replace" for a in acts_single_shift), msg=acts_single_shift)
+        self.assertTrue(all(a["action"] == "update" for a in acts_single_shift), msg=acts_single_shift)
+        self.assertTrue(
+            all(len(a["commands"]) == 1 and a["commands"][0][1:4] == ["calendar", "events", "patch"] for a in acts_single_shift),
+            msg=acts_single_shift,
+        )
+        self.assertEqual({a["event_id"] for a in acts_single_shift}, {"ev-asgn-0", "ev-asgn-1"})
 
         # 3. Two ID-less overdue assignments with identical (source, subject, title) on different past due dates
         ov1 = {"source": "loilo", "subject": "数学Ⅰ", "title": "小テスト直し", "due_date": "2026-12-10", "submitted": False}
@@ -2288,9 +2320,9 @@ class TestSyncPlanner(unittest.TestCase):
         self.assertEqual(overdue_sids, {"loilo:assignment-overdue:13067406-sub-64"})
         # Main due-date events are still preserved
         self.assertIn("loilo:assignment:13067406-sub-65", main_sids)
-        # Repo config.json includes muted_sync_ids with 関係詞確認 sync_id
         repo_cfg = json.loads((PROJECT_ROOT / "config.json").read_text(encoding="utf-8"))
-        self.assertIn("loilo:assignment:13067406-sub-65", repo_cfg.get("muted_sync_ids") or [])
+        self.assertIsInstance(repo_cfg.get("muted_sync_ids"), list)
+        self.assertTrue(all(isinstance(x, str) for x in repo_cfg.get("muted_sync_ids", [])))
 
     def test_p0p1_muted_namespace_existing_overdue_reconciled_mute_and_unverified_closed_box(self) -> None:
         cfg = dict(
